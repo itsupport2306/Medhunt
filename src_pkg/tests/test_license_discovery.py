@@ -74,6 +74,21 @@ def test_npi_source_matches_doximity_title_with_middle_initial_and_unicode_dash(
     assert license_discovery._states(page) == ["VA"]
 
 
+def test_full_middle_name_may_match_shorter_title_only_with_city_and_specialty():
+    page = license_discovery._page(
+        "<title>Dr. Michael Singleton, MD - New York, NY | Anesthesiology</title>"
+        "<li>NY State Medical License Active through 2028</li>"
+    )
+    candidate = {
+        "name": "Michael Newman Singleton", "location": "New York, NY",
+        "source": "npino", "source_id": "1003159666",
+        "notes": "Headline: Anesthesiology\nNPI: 1003159666",
+    }
+    assert license_discovery._profile_matches(page, candidate)
+    assert not license_discovery._profile_matches(page, {**candidate, "location": "Richmond, VA"})
+    assert not license_discovery._profile_matches(page, {**candidate, "notes": "Headline: Emergency Medicine"})
+
+
 def test_same_npi_allows_changed_practice_city():
     page = license_discovery._page(
         "<title>Dr. Michelle Susco, MD - Arlington, VA | Pediatrics</title>"
@@ -115,6 +130,20 @@ def test_delivery_records_lookup_outcome(tmp_path, monkeypatch):
             "SELECT license_discovery FROM nexus_deliveries WHERE id=1"
         ).fetchone()
     assert json.loads(saved["license_discovery"])["sources"][0]["http_status"] == 403
+
+
+def test_same_delivery_lease_fences_creation_and_followup_state_write(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "DATABASE_URL", "")
+    monkeypatch.setattr(config, "DB_PATH", str(tmp_path / "medhunt.sqlite"))
+    with store._conn() as connection:
+        connection.execute(
+            """INSERT INTO nexus_deliveries
+               (candidate_id,resume_id,identity_key,status,lease_until,created,updated)
+               VALUES (1,1,'person-1','processing',123,1,1)"""
+        )
+    assert store.mark_nexus_delivery_writing(1, expected_lease_until=123, operation="candidate_creation")
+    assert store.mark_nexus_delivery_writing(1, expected_lease_until=123, operation="preferred_state_update")
+    assert not store.mark_nexus_delivery_writing(1, expected_lease_until=124, operation="resume_upload")
 
 
 def test_rejects_same_name_in_different_location_then_checks_healthgrades():

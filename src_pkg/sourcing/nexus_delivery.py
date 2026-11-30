@@ -350,7 +350,7 @@ def process_once() -> dict | None:
                 # Certifications & Licensure section as License: evidence in
                 # candidate.notes. Do not search Doximity (or other sites) if
                 # those source-visible licenses are missing or not current.
-                store.save_nexus_license_discovery(
+                saved = store.save_nexus_license_discovery(
                     delivery_id,
                     {"reason": "usnews_profile_is_authoritative", "source": "usnews"},
                     expected_lease_until=lease_until,
@@ -359,13 +359,18 @@ def process_once() -> dict | None:
                 # Discovery is bounded and runs in the background delivery worker.
                 evidence, diagnostics = license_discovery.discover_with_diagnostics(candidate)
                 payload["license_discovery"] = evidence
-                store.save_nexus_license_discovery(
+                saved = store.save_nexus_license_discovery(
                     delivery_id, diagnostics, expected_lease_until=lease_until,
                 )
         else:
-            store.save_nexus_license_discovery(
+            saved = store.save_nexus_license_discovery(
                 delivery_id, {"reason": "source_profile_license"},
                 expected_lease_until=lease_until,
+            )
+        if not saved:
+            raise nexus_sync.NexusIndeterminateError(
+                "License discovery outcome could not be saved before Nexus delivery.",
+                operation="license_discovery", code="license_discovery_not_saved",
             )
         try:
             resume_pdf, _ = resume_enrichment.refresh_contact_sheet(

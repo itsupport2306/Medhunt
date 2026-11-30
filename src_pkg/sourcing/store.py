@@ -2617,12 +2617,12 @@ def claim_nexus_delivery(lease_seconds=90):
 
 
 def mark_nexus_delivery_writing(delivery_id, *, expected_lease_until, operation):
-    """Fence one claimed row immediately before its first upstream mutation."""
+    """Fence every remote mutation to the same live delivery lease."""
     with _conn() as connection:
         updated = connection.execute(
             """UPDATE nexus_deliveries
                SET status='writing',operation=?,updated=?
-               WHERE id=? AND status='processing' AND lease_until=?""",
+               WHERE id=? AND status IN ('processing','writing') AND lease_until=?""",
             (
                 str(operation or "write")[:80], time.time(), int(delivery_id),
                 float(expected_lease_until),

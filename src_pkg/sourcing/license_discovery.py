@@ -98,10 +98,31 @@ def _candidate_state(location: str) -> str:
 
 
 def _profile_matches(page: _Page, candidate: dict) -> bool:
-    expected_name = _name(str(candidate.get("name") or ""))
+    raw_name = str(candidate.get("name") or "")
+    expected_name = _name(raw_name)
     title = unescape(page.title)
-    if not expected_name or _name(title) != expected_name:
+    title_name = _name(title)
+    if not expected_name or not title_name:
         return False
+    if title_name != expected_name:
+        # NPI directories often include a full middle name that directory
+        # profile titles omit. Require the same first/last name, practice
+        # city/state, and specialty before accepting that shorter title.
+        expected_parts = re.findall(r"[a-z]+", raw_name.casefold())
+        title_parts = re.findall(r"[a-z]+", re.split(r"\s*(?:\||\u2013|\u2014|\s+-\s+)\s*", title, maxsplit=1)[0].casefold())
+        title_parts = [part for part in title_parts if part not in {"dr", "md", "do", "dds", "dmd", "np", "crna", "rn", "phd", "dnp"}]
+        location = str(candidate.get("location") or "")
+        city = location.split(",", 1)[0].strip()
+        state = _candidate_state(location)
+        headline = re.search(r"^Headline:\s*(.+)$", str(candidate.get("notes") or ""), re.M)
+        specialty = headline.group(1).strip() if headline else ""
+        if (len(expected_parts) < 3 or len(title_parts) != 2
+                or (expected_parts[0], expected_parts[-1]) != tuple(title_parts)
+                or not city or not state
+                or not re.search(rf"\b{re.escape(city)}\b", title, re.I)
+                or not re.search(rf"\b{re.escape(state)}\b", title, re.I)
+                or not specialty or specialty.casefold() not in title.casefold()):
+            return False
     npi = str(candidate.get("npi") or candidate.get("source_id") or "").strip()
     if str(candidate.get("source") or "").casefold() in {
         "npino", "npiprofile", "usnews", "sharecare", "healthgrades"
