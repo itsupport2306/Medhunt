@@ -5,8 +5,9 @@ import sys
 import httpx
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from sourcing import config, license_discovery, nexus_sync, store
+from sourcing import config, license_discovery, nexus_delivery, nexus_sync, store
 import api as api_module
+import repair_nexus_license_states
 
 
 def test_uses_first_exact_location_matched_current_license():
@@ -144,6 +145,24 @@ def test_same_delivery_lease_fences_creation_and_followup_state_write(tmp_path, 
     assert store.mark_nexus_delivery_writing(1, expected_lease_until=123, operation="candidate_creation")
     assert store.mark_nexus_delivery_writing(1, expected_lease_until=123, operation="preferred_state_update")
     assert not store.mark_nexus_delivery_writing(1, expected_lease_until=124, operation="resume_upload")
+
+
+def test_existing_candidate_repair_is_read_only_without_apply(monkeypatch):
+    monkeypatch.setattr(store, "get_candidate", lambda candidate_id: {
+        "id": candidate_id, "name": "Deepa Asokan", "location": "Newark, NJ", "source": "npino",
+    })
+    monkeypatch.setattr(store, "list_nexus_deliveries", lambda candidate_id: [{
+        "nexus_candidate_id": "712", "requested_by": "user-1",
+    }])
+    monkeypatch.setattr(license_discovery, "discover_with_diagnostics", lambda candidate: (
+        {"source": "doximity", "states": ["NJ"]}, {"sources": []},
+    ))
+    monkeypatch.setattr(nexus_delivery, "_delivery_settings", lambda user_id: (
+        (_ for _ in ()).throw(AssertionError("dry run must not connect to Nexus"))
+    ))
+    result = repair_nexus_license_states.repair([1])
+    assert result[0]["status"] == "ready"
+    assert result[0]["states"] == ["NJ"]
 
 
 def test_rejects_same_name_in_different_location_then_checks_healthgrades():
