@@ -80,7 +80,7 @@ def _page(markup: str) -> _Page:
 def _name(value: str) -> str:
     # Directory profile titles append credentials, location, and specialty.
     # Split on Unicode or ASCII dashes before normalizing the name.
-    value = re.split(r"\s*(?:\||\u2013|\u2014|\s+-\s+)\s*", value, maxsplit=1)[0]
+    value = re.split(r"\s*(?:\||\u2013|\u2014|\ufffd|\s+-\s+)\s*", value, maxsplit=1)[0]
     value = re.sub(r"\bDr\.?\s+", "", value, flags=re.I)
     value = _NAME_SUFFIX.sub("", value)
     parts = re.findall(r"[a-z]+", value.casefold())
@@ -113,7 +113,7 @@ def _profile_matches(page: _Page, candidate: dict) -> bool:
         # profile titles omit. Require the same first/last name, practice
         # city/state, and specialty before accepting that shorter title.
         expected_parts = re.findall(r"[a-z]+", raw_name.casefold())
-        title_parts = re.findall(r"[a-z]+", re.split(r"\s*(?:\||\u2013|\u2014|\s+-\s+)\s*", title, maxsplit=1)[0].casefold())
+        title_parts = re.findall(r"[a-z]+", re.split(r"\s*(?:\||\u2013|\u2014|\ufffd|\s+-\s+)\s*", title, maxsplit=1)[0].casefold())
         title_parts = [part for part in title_parts if part not in {"dr", "md", "do", "dds", "dmd", "np", "crna", "rn", "phd", "dnp"}]
         location = str(candidate.get("location") or "")
         city = location.split(",", 1)[0].strip()
@@ -151,7 +151,7 @@ def _profile_matches(page: _Page, candidate: dict) -> bool:
 
 
 def _relocated_profile_matches(page: _Page, candidate: dict) -> bool:
-    """Recognize a same-state NPI profile when only the practice city changed.
+    """Recognize a uniquely corroborated NPI profile when the title differs.
 
     This weaker match is accepted only after all bounded search results have
     been checked and exactly one profile meets every corroborating condition.
@@ -161,11 +161,16 @@ def _relocated_profile_matches(page: _Page, candidate: dict) -> bool:
     if not re.fullmatch(r"\d{10}", str(candidate.get("source_id") or "")):
         return False
     title = unescape(page.title)
-    title_name = re.split(r"\s*(?:\||\u2013|\u2014|\s+-\s+)\s*", title, maxsplit=1)[0]
+    title_name = re.split(r"\s*(?:\||\u2013|\u2014|\ufffd|\s+-\s+)\s*", title, maxsplit=1)[0]
     title_name = _NAME_SUFFIX.sub("", re.sub(r"\bDr\.?\s+", "", title_name, flags=re.I))
     expected_parts = re.findall(r"[a-z]+", str(candidate.get("name") or "").casefold())
     title_parts = re.findall(r"[a-z]+", title_name.casefold())
-    if len(expected_parts) < 2 or expected_parts != title_parts:
+    abbreviated_name = (
+        len(expected_parts) >= 3 and len(title_parts) == 2
+        and expected_parts[0] == title_parts[0]
+        and expected_parts[-1] == title_parts[-1]
+    )
+    if len(expected_parts) < 2 or not (expected_parts == title_parts or abbreviated_name):
         return False
     location = str(candidate.get("location") or "")
     state = _candidate_state(location)
@@ -179,8 +184,16 @@ def _relocated_profile_matches(page: _Page, candidate: dict) -> bool:
         return False
     notes = str(candidate.get("notes") or "")
     headline = re.search(r"^Headline:\s*(.+)$", notes, re.M)
-    if not headline or headline.group(1).strip().casefold() not in title.casefold():
-        return False
+    specialty_matches = bool(headline and headline.group(1).strip().casefold() in title.casefold())
+    if not specialty_matches:
+        # Doximity sometimes uses the generic title "Resident Physician" and
+        # omits an NPI record's middle name. Require the exact practice city,
+        # same-state NPI license, and a unique search result before accepting.
+        city = location.split(",", 1)[0].strip()
+        if not (abbreviated_name and city
+                and re.search(rf"\b{re.escape(city)}\b", title_location, re.I)
+                and re.search(r"\|\s*Resident Physician\b", title, re.I)):
+            return False
     # The NPI record must independently report a license in this state.
     return any(
         _candidate_state(match.group(1)) == state
@@ -292,7 +305,7 @@ def discover_with_diagnostics(candidate: dict, *, client: httpx.Client | None = 
                     outcome["status"] = "no_current_dated_license"
                 if len(relocated) == 1:
                     url, states = next(iter(relocated.items()))
-                    outcome["status"] = "verified_relocated_same_state"
+                    outcome["status"] = "verified_unique_same_state_profile"
                     return {"source": source, "source_url": url, "states": states}, diagnostics
                 if len(relocated) > 1:
                     outcome["status"] = "ambiguous_relocated_profiles"

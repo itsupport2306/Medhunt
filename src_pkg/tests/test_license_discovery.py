@@ -150,7 +150,49 @@ def test_unique_same_state_profile_survives_changed_practice_city():
             candidate, client=client,
         )
     assert evidence["states"] == ["MI"]
-    assert diagnostics["sources"][0]["status"] == "verified_relocated_same_state"
+    assert diagnostics["sources"][0]["status"] == "verified_unique_same_state_profile"
+
+
+def test_npi_middle_name_and_generic_resident_title_match_unique_doximity_profile():
+    candidate = {
+        "name": "William Nolan Bagnal", "location": "Charleston, SC",
+        "source": "npino", "source_id": "1003482696",
+        "notes": "Headline: Anesthesiology\nLicense: 86040 (South Carolina)",
+    }
+    def respond(request):
+        if request.url.path == "/find_web/public_search/users":
+            return httpx.Response(200, text='<a href="/pub/william-bagnal-md">Profile</a>')
+        if request.url.path == "/pub/william-bagnal-md":
+            return httpx.Response(200, text=(
+                "<title>Dr. William Bagnal, MD \ufffd Charleston, SC | Resident Physician</title>"
+                "<li>SC State Medical License 2021 - 2027</li>"
+            ))
+        raise AssertionError(request.url)
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        evidence, diagnostics = license_discovery.discover_with_diagnostics(
+            candidate, client=client,
+        )
+    assert evidence["states"] == ["SC"]
+    assert diagnostics["sources"][0]["status"] == "verified_unique_same_state_profile"
+
+
+def test_generic_resident_title_requires_npi_license_and_exact_city():
+    page = license_discovery._page(
+        "<title>Dr. William Bagnal, MD \ufffd Charleston, SC | Resident Physician</title>"
+        "<li>SC State Medical License 2021 - 2027</li>"
+    )
+    candidate = {
+        "name": "William Nolan Bagnal", "location": "Charleston, SC",
+        "source": "npino", "source_id": "1003482696",
+        "notes": "Headline: Anesthesiology\nLicense: 86040 (South Carolina)",
+    }
+    assert license_discovery._relocated_profile_matches(page, candidate)
+    assert not license_discovery._relocated_profile_matches(
+        page, {**candidate, "location": "Columbia, SC"},
+    )
+    assert not license_discovery._relocated_profile_matches(
+        page, {**candidate, "notes": "Headline: Anesthesiology"},
+    )
 
 
 def test_changed_city_does_not_resolve_shortened_name_or_different_state():
