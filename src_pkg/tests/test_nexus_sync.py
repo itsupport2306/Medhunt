@@ -300,7 +300,7 @@ def _client(settings, handler):
     return nexus_sync.NexusClient(settings, http_client=http)
 
 
-def test_extension_rejects_saved_nexus_link_without_remote_write():
+def test_extension_saved_link_without_evidence_changes_no_remote_field():
     calls = []
 
     def handler(request):
@@ -311,10 +311,12 @@ def test_extension_rejects_saved_nexus_link_without_remote_write():
     payload["nexus_candidate_id"] = "remote_77"
     payload["reject_existing"] = True
     settings = _settings()
-    with pytest.raises(nexus_sync.NexusAlreadyPresent):
-        nexus_sync.process_delivery(
-            payload, PDF, settings=settings, client=_client(settings, handler),
-        )
+    result = nexus_sync.process_delivery(
+        payload, PDF, settings=settings, client=_client(settings, handler),
+    )
+    assert result["action"] == "existing_fields_filled"
+    assert result["npi_updated"] is False
+    assert result["states_updated"] is False
     assert calls == []
 
 
@@ -322,6 +324,8 @@ def test_extension_rejects_remote_match_on_secondary_contact_before_create():
     searches = []
 
     def handler(request):
+        if request.method == "GET" and request.url.path.endswith("/candidates/88"):
+            return httpx.Response(200, json={"candidateId": 88})
         assert request.url.path.endswith("/candidates/search")
         query = json.loads(request.content)
         searches.append(query.get("email") or query.get("phone"))
@@ -332,11 +336,68 @@ def test_extension_rejects_remote_match_on_secondary_contact_before_create():
     payload = _payload(emails=["jane.example@example.com", "other@example.com"])
     payload["reject_existing"] = True
     settings = _settings()
-    with pytest.raises(nexus_sync.NexusAlreadyPresent):
+    with pytest.raises(nexus_sync.NexusIndeterminateError) as caught:
         nexus_sync.process_delivery(
             payload, PDF, settings=settings, client=_client(settings, handler),
         )
-    assert searches == ["jane.example@example.com", "other@example.com"]
+    assert caught.value.code == "nexus_contact_name_missing"
+    assert searches == ["jane.example@example.com", "other@example.com", "(614) 555-0123"]
+
+
+def test_existing_candidate_receives_only_missing_npi_and_license_states(monkeypatch):
+    monkeypatch.setattr(nexus_sync, "_exact_master_id", lambda *_args, **_kwargs: 16609)
+    remote = {"candidateId": 88, "npi": None, "preferredStateIds": [],
+              "firstName": "Jane", "lastName": "Example", "email": "old@example.test"}
+    patches = []
+
+    def handler(request):
+        if request.url.path.endswith("/candidates/search"):
+            return httpx.Response(200, json={"records": [
+                {"candidateId": 88, "firstName": "Jane", "lastName": "Example"}
+            ]})
+        if request.method == "GET":
+            return httpx.Response(200, json=remote)
+        if request.method == "PATCH":
+            patch = json.loads(request.content)
+            patches.append(patch)
+            remote.update(patch)
+            return httpx.Response(200, json={"id": 88})
+        raise AssertionError(request.url)
+
+    payload = _payload(source="npino", source_id="1811979529")
+    payload["reject_existing"] = True
+    payload["license_discovery"] = {"source": "doximity", "states": ["FL"]}
+    result = nexus_sync.process_delivery(
+        payload, PDF, settings=_settings(), client=_client(_settings(), handler),
+    )
+    assert result["action"] == "existing_fields_filled"
+    assert result["nexus_candidate_id"] == "88"
+    assert patches == [{"npi": 1811979529}, {"preferredStateIds": [16609]}]
+    assert remote["email"] == "old@example.test"
+
+
+def test_existing_candidate_with_populated_fields_is_not_changed(monkeypatch):
+    monkeypatch.setattr(nexus_sync, "_exact_master_id", lambda *_args, **_kwargs: 16609)
+    calls = []
+    def handler(request):
+        calls.append(request.method)
+        if request.method == "GET":
+            return httpx.Response(200, json={
+                "candidateId": 88, "npi": 1811979529,
+                "preferredStateIds": [16615],
+            })
+        raise AssertionError("Populated Nexus fields must not be patched")
+    payload = _payload(source="npino", source_id="1811979529")
+    payload["reject_existing"] = True
+    payload["nexus_candidate_id"] = "88"
+    payload["license_discovery"] = {"source": "doximity", "states": ["FL"]}
+    result = nexus_sync.process_delivery(
+        payload, PDF, settings=_settings(), client=_client(_settings(), handler),
+    )
+    assert result["action"] == "existing_fields_filled"
+    assert result["npi_updated"] is False
+    assert result["states_updated"] is False
+    assert calls == ["GET", "GET"]
 
 
 def test_unlinked_candidate_is_created_with_whitelisted_trusted_fields():
@@ -447,7 +508,7 @@ def test_nexus_npi_patch_2xx_without_readback_is_not_treated_as_success():
     assert caught.value.code == "nexus_npi_not_confirmed"
 
 
-def test_existing_matching_npi_is_rewritten_and_read_back():
+def test_existing_matching_npi_is_left_untouched():
     requests = []
 
     def handler(request):
@@ -463,8 +524,8 @@ def test_existing_matching_npi_is_rewritten_and_read_back():
     client = _client(settings, handler)
     assert nexus_sync._update_missing_candidate_npi(
         client, "704", "1811979529",
-    ) is True
-    assert [method for method, _ in requests] == ["GET", "PATCH", "GET"]
+    ) is False
+    assert [method for method, _ in requests] == ["GET"]
 
 
 def test_placeholder_npi_is_treated_as_missing_and_replaced():

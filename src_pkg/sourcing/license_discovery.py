@@ -1,6 +1,6 @@
 """Best-effort public state-license discovery for Nexus delivery.
 
-Only dated license statements on an exact, location-matched profile are used.
+Only dated or explicitly active license statements on a matched profile are used.
 Search pages and snippets are never evidence. Network failures leave the
 candidate unchanged; they must not fail contact enrichment or Nexus delivery.
 """
@@ -35,6 +35,10 @@ _LICENSE = re.compile(
     r".{0,90}?(?:Active\s+through\s+(20\d{2})|"
     r"(?:19|20)\d{2}\s*[-\u2013\u2014]\s*(20\d{2})|"
     r"Expires?\s+(?:\w+\s+\d{1,2},?\s+)?(20\d{2}))",
+    re.I,
+)
+_LICENSE_LABEL = re.compile(
+    rf"\b([A-Z]{{2}}|{_STATE_NAMES})\s+State\s+(?:Medical\s+)?Licen[cs]e\b",
     re.I,
 )
 _NAME_SUFFIX = re.compile(r"\b(?:MD|DO|DDS|DMD|NP|CRNA|RN|PA-C|PhD|DNP)\b", re.I)
@@ -189,12 +193,24 @@ def _states(page: _Page) -> list[str]:
     year = datetime.now(timezone.utc).year
     names = resume_extraction._US_STATES
     found = []
-    for match in _LICENSE.finditer(text):
-        if re.search(r"\b(?:inactive|expired|suspended|revoked|lapsed)\b", match.group(0), re.I):
+    labels = list(_LICENSE_LABEL.finditer(text))
+    for index, label in enumerate(labels):
+        end = labels[index + 1].start() if index + 1 < len(labels) else len(text)
+        status = text[label.end():min(end, label.end() + 90)]
+        if re.search(r"\b(?:inactive|expired|suspended|revoked|lapsed)\b", status, re.I):
             continue
-        if int(next(group for group in match.groups()[1:] if group)) < year:
+        dated = _LICENSE.search(label.group(0) + status)
+        if dated:
+            current = int(next(group for group in dated.groups()[1:] if group)) >= year
+        else:
+            # A bare undated license is not evidence. An explicit Active status
+            # is, but never reinterpret an expired "Active through" as undated.
+            current = bool(re.search(r"\bActive\b", status[:45], re.I)) and not bool(
+                re.search(r"\bActive\s+through\b|\bExpires?\b|\b(?:19|20)\d{2}\b", status, re.I)
+            )
+        if not current:
             continue
-        code = names.get(match.group(1).casefold(), match.group(1).upper())
+        code = names.get(label.group(1).casefold(), label.group(1).upper())
         if code in names.values() and code not in found:
             found.append(code)
     return found

@@ -780,7 +780,7 @@ def _candidate_npi(candidate: Mapping[str, Any], accepted: Mapping[str, Any]) ->
 
 
 def _current_license_states(candidate: Mapping[str, Any], *, current_year: int | None = None) -> list[str]:
-    """Read current dated state licenses from the three public profile sources."""
+    """Read current dated or explicitly active state licenses from public profiles."""
     if str(candidate.get("source") or "").casefold() not in {"doximity", "healthgrades", "usnews"}:
         return []
     year = current_year or datetime.now(timezone.utc).year
@@ -804,7 +804,10 @@ def _current_license_states(candidate: Mapping[str, Any], *, current_year: int |
             r"\b(?:19|20)\d{2}\s*[-\u2013\u2014]\s*(20\d{2})\b|"
             r"\bExpires?\s+(?:\w+\s+\d{1,2},?\s+)?(20\d{2})\b", value, re.I,
         )
-        if not expiry or int(next(part for part in expiry.groups() if part)) < year:
+        undated_active = bool(re.search(r"\bActive\b", value, re.I)) and not bool(
+            re.search(r"\bActive\s+through\b|\bExpires?\b|\b(?:19|20)\d{2}\b", value, re.I)
+        )
+        if not undated_active and (not expiry or int(next(part for part in expiry.groups() if part)) < year):
             continue
         span = re.search(r"\b((?:19|20)\d{2})\s*[-\u2013\u2014]\s*((?:19|20)\d{2})\b", value)
         if span and int(span.group(1)) > year:
@@ -1870,11 +1873,23 @@ def _candidate_ids(rows: Sequence[Mapping[str, Any]], *, basis: str) -> set[str]
     return ids
 
 
+def _remote_candidate_record(client: NexusClient, candidate_id: str) -> Mapping[str, Any]:
+    path = f"/api/api-integration/v1/candidates/{quote(candidate_id, safe='')}"
+    remote = client.request("GET", path, operation="duplicate identity lookup").json()
+    if not isinstance(remote, Mapping):
+        raise NexusRetryableError(
+            "Nexus candidate identity could not be read.", operation="duplicate_search",
+        )
+    data = remote.get("data") if isinstance(remote.get("data"), Mapping) else remote
+    return data
+
+
 def _resolve_duplicate(
     email_rows: Sequence[Mapping[str, Any]],
     phone_rows: Sequence[Mapping[str, Any]],
     *,
     expected_name: str = "",
+    remote_reader: Callable[[str], Mapping[str, Any]] | None = None,
 ) -> tuple[str | None, list[str]]:
     email_ids = _candidate_ids(email_rows, basis="email")
     phone_ids = _candidate_ids(phone_rows, basis="phone")
@@ -1889,13 +1904,15 @@ def _resolve_duplicate(
         for basis, values in (("email", email_ids), ("phone", phone_ids))
         if values
     ]
-    if ids and len(matched_by) == 1 and expected_name:
+    if ids and expected_name:
         selected_id = next(iter(ids))
         source_rows = email_rows if email_ids else phone_rows
         match = next(
             (row for row in source_rows if str(_row_id(row) or "") == selected_id),
             {},
         )
+        if not any(match.get(key) for key in ("name", "fullName", "candidateName", "firstName")) and remote_reader:
+            match = remote_reader(selected_id)
         returned_name = str(
             match.get("name") or match.get("fullName") or match.get("candidateName") or ""
         ).strip()
@@ -1957,11 +1974,10 @@ def _update_missing_candidate_npi(
             operation="candidate NPI update",
             code="nexus_npi_conflict",
         )
-    # Always PATCH even when the initial GET reports the desired value. This
-    # verifies the documented update route itself, since the candidate create
-    # endpoint can acknowledge NPI without making the Nexus UI field visible.
+    if current_npi == npi:
+        return False
     # Treat placeholders such as 0, truncated values, or other numeric junk as
-    # missing; only the exact 10-digit source value is acceptable.
+    # missing; preserve a valid NPI already present in Nexus.
     if before_write:
         before_write("candidate_npi_update")
     client.request(
@@ -2057,6 +2073,7 @@ def _update_preferred_license_states(
     candidate_id: str,
     identity: Mapping[str, Any],
     before_write: Callable[[str], None] | None = None,
+    *, only_if_missing: bool = False,
 ) -> bool:
     """Merge evidenced license states into an existing Nexus preference list."""
     codes = identity.get("current_license_states") or []
@@ -2078,10 +2095,13 @@ def _update_preferred_license_states(
         raise NexusRetryableError(
             "Nexus preferred states could not be read.", operation="preferred state lookup",
         )
+    remote_data = remote.get("data") if isinstance(remote.get("data"), Mapping) else remote
     existing = {
-        int(value) for value in (remote.get("preferredStateIds") or [])
+        int(value) for value in (remote_data.get("preferredStateIds") or [])
         if str(value).isdigit()
     }
+    if only_if_missing and existing:
+        return False
     combined = sorted(existing | state_ids)
     if set(combined) == existing:
         return False
@@ -2090,8 +2110,9 @@ def _update_preferred_license_states(
     client.request("PATCH", path, operation="preferred state update", write=True,
                    json={"preferredStateIds": combined})
     verified = client.request("GET", path, operation="preferred state verification").json()
-    if not isinstance(verified, Mapping) or not set(combined).issubset({
-        int(value) for value in (verified.get("preferredStateIds") or [])
+    verified_data = verified.get("data") if isinstance(verified, Mapping) and isinstance(verified.get("data"), Mapping) else verified
+    if not isinstance(verified_data, Mapping) or not set(combined).issubset({
+        int(value) for value in (verified_data.get("preferredStateIds") or [])
         if str(value).isdigit()
     }):
         raise NexusIndeterminateError(
@@ -2180,9 +2201,20 @@ def process_delivery(
                 code="nexus_candidate_id_invalid",
             )
         if payload.get("reject_existing") is True:
-            raise NexusAlreadyPresent(
-                "Candidate already exists in Nexus.", operation="duplicate_search",
+            npi_updated = _update_missing_candidate_npi(
+                client, linked_candidate_id, identity.get("npi"), before_write=before_write,
             )
+            states_updated = _update_preferred_license_states(
+                client, linked_candidate_id, identity, before_write=before_write,
+                only_if_missing=True,
+            )
+            return {
+                "status": "delivered", "action": "existing_fields_filled",
+                "npi_updated": npi_updated, "states_updated": states_updated,
+                "nexus_candidate_id": linked_candidate_id,
+                "matched_by": ["stored_link"], "resume_id": resume_id,
+                "checksum_sha256": checksum,
+            }
         _update_missing_candidate_npi(
             client, linked_candidate_id, identity.get("npi"), before_write=before_write,
         )
@@ -2237,16 +2269,33 @@ def process_delivery(
                 phone = _phone(item.get("value"))
                 if phone:
                     phones.add(phone)
-        for email in sorted(emails - {""}):
-            if client.search_candidates(email=email):
-                raise NexusAlreadyPresent(
-                    "Candidate already exists in Nexus.", operation="duplicate_search",
+        email_rows = [row for email in sorted(emails - {""})
+                      for row in client.search_candidates(email=email)]
+        phone_rows = [row for phone in sorted(phones - {""})
+                      for row in client.search_candidates(phone=phone)]
+        if email_rows or phone_rows:
+            remote_id, matched_by = _resolve_duplicate(
+                email_rows, phone_rows, expected_name=str(candidate.get("name") or ""),
+                remote_reader=lambda selected_id: _remote_candidate_record(client, selected_id),
+            )
+            if remote_id is None:
+                raise NexusIndeterminateError(
+                    "Nexus duplicate search could not identify one candidate.",
+                    operation="duplicate_search",
                 )
-        for phone in sorted(phones - {""}):
-            if client.search_candidates(phone=phone):
-                raise NexusAlreadyPresent(
-                    "Candidate already exists in Nexus.", operation="duplicate_search",
-                )
+            npi_updated = _update_missing_candidate_npi(
+                client, remote_id, identity.get("npi"), before_write=before_write,
+            )
+            states_updated = _update_preferred_license_states(
+                client, remote_id, identity, before_write=before_write,
+                only_if_missing=True,
+            )
+            return {
+                "status": "delivered", "action": "existing_fields_filled",
+                "npi_updated": npi_updated, "states_updated": states_updated,
+                "nexus_candidate_id": remote_id, "matched_by": matched_by,
+                "resume_id": resume_id, "checksum_sha256": checksum,
+            }
     # Legacy callers may still update saved links; extension deliveries set
     # reject_existing so they never enter those paths.
     profile = _build_profile(client, identity, settings.default_profile)

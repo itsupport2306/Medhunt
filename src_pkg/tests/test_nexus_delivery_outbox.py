@@ -580,7 +580,7 @@ def test_worker_skips_existing_nexus_candidate_without_writing(monkeypatch):
     assert store.nexus_delivery_summary([candidate_id])["already_in_nexus"] == 1
 
 
-def test_worker_skips_saved_link_before_resume_processing(monkeypatch):
+def test_worker_checks_saved_link_for_missing_npi_and_states(monkeypatch):
     store.reset()
     monkeypatch.setattr(config, "NEXUS_SYNC_ENABLED", True)
     candidate_id = store.add_candidate("Jane Doe", "Atlanta, GA", source="indeed")
@@ -591,14 +591,15 @@ def test_worker_skips_saved_link_before_resume_processing(monkeypatch):
     queued = store.get_nexus_delivery_for_resume(resume["id"])
     store.save_nexus_candidate_link(queued["identity_key"], candidate_id, "9001")
 
-    def must_not_run(*_args, **_kwargs):
-        raise AssertionError("Existing Nexus candidate must not be updated")
-
-    monkeypatch.setattr(nexus_delivery.nexus_sync, "process_delivery", must_not_run)
-    monkeypatch.setattr(nexus_delivery.resume_enrichment, "refresh_contact_sheet", must_not_run)
+    seen = []
+    def existing_fields_only(payload, _resume_pdf, **_kwargs):
+        seen.append(payload["nexus_candidate_id"])
+        return {"nexus_candidate_id": "9001", "action": "existing_fields_filled"}
+    monkeypatch.setattr(nexus_delivery.nexus_sync, "process_delivery", existing_fields_only)
     result = nexus_delivery.process_once()
-    assert result["status"] == "already_in_nexus"
-    assert store.nexus_delivery_summary([candidate_id])["already_in_nexus"] == 1
+    assert result["status"] == "succeeded"
+    assert seen == ["9001"]
+    assert store.get_nexus_delivery_for_resume(resume["id"])["status"] == "succeeded"
 
 
 def test_worker_holds_remote_success_when_identity_link_conflicts(monkeypatch):

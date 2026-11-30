@@ -75,6 +75,25 @@ def test_npi_source_matches_doximity_title_with_middle_initial_and_unicode_dash(
     assert license_discovery._states(page) == ["VA"]
 
 
+def test_undated_active_license_is_used_but_expired_or_bare_license_is_not():
+    page = license_discovery._page(
+        "<title>Dr. Jane Example, MD - Reston, VA | Pediatrics</title>"
+        "<li>VA State Medical License Active</li>"
+        "<li>NY State Medical License Active through 2021</li>"
+        "<li>CA State Medical License</li>"
+        "<li>TX State Medical License Inactive</li>"
+        "<li>NM State Medical License</li>"
+        "<li>ND State Medical License Active through 2028</li>"
+    )
+    assert license_discovery._states(page) == ["VA", "ND"]
+    assert nexus_sync._current_license_states({
+        "source": "doximity",
+        "notes": "License: VA State Medical License Active\n"
+                 "License: NY State Medical License Active through 2021\n"
+                 "License: CA State Medical License",
+    }, current_year=2026) == ["VA"]
+
+
 def test_full_middle_name_may_match_shorter_title_only_with_city_and_specialty():
     page = license_discovery._page(
         "<title>Dr. Michael Singleton, MD - New York, NY | Anesthesiology</title>"

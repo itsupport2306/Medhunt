@@ -338,12 +338,6 @@ def process_once() -> dict | None:
             return {"status": "waiting_for_classification", "delivery_id": delivery_id}
         payload = _payload(delivery, candidate, resume)
         payload["reject_existing"] = True
-        if payload.get("nexus_candidate_id"):
-            store.finish_nexus_delivery(
-                delivery_id, "already_in_nexus", operation="stored_nexus_link",
-                error="nexus_already_present", expected_lease_until=lease_until,
-            )
-            return {"status": "already_in_nexus", "delivery_id": delivery_id}
         if not nexus_sync._current_license_states(candidate):
             if str(candidate.get("source") or "").casefold() == "usnews":
                 # U.S. News profile imports already capture the profile's own
