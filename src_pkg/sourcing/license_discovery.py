@@ -146,6 +146,44 @@ def _profile_matches(page: _Page, candidate: dict) -> bool:
     return bool(full_name and re.search(rf"\b{re.escape(full_name)}\b", title_location, re.I))
 
 
+def _relocated_profile_matches(page: _Page, candidate: dict) -> bool:
+    """Recognize a same-state NPI profile when only the practice city changed.
+
+    This weaker match is accepted only after all bounded search results have
+    been checked and exactly one profile meets every corroborating condition.
+    """
+    if str(candidate.get("source") or "").casefold() not in {"npino", "npiprofile"}:
+        return False
+    if not re.fullmatch(r"\d{10}", str(candidate.get("source_id") or "")):
+        return False
+    title = unescape(page.title)
+    title_name = re.split(r"\s*(?:\||\u2013|\u2014|\s+-\s+)\s*", title, maxsplit=1)[0]
+    title_name = _NAME_SUFFIX.sub("", re.sub(r"\bDr\.?\s+", "", title_name, flags=re.I))
+    expected_parts = re.findall(r"[a-z]+", str(candidate.get("name") or "").casefold())
+    title_parts = re.findall(r"[a-z]+", title_name.casefold())
+    if len(expected_parts) < 2 or expected_parts != title_parts:
+        return False
+    location = str(candidate.get("location") or "")
+    state = _candidate_state(location)
+    if not state or state not in _states(page):
+        return False
+    title_location = title.split("|", 1)[0]
+    state_name = next((name for name, code in resume_extraction._US_STATES.items()
+                       if code == state and len(name) > 2), "")
+    if not (re.search(rf"\b{re.escape(state)}\b", title_location, re.I)
+            or (state_name and re.search(rf"\b{re.escape(state_name)}\b", title_location, re.I))):
+        return False
+    notes = str(candidate.get("notes") or "")
+    headline = re.search(r"^Headline:\s*(.+)$", notes, re.M)
+    if not headline or headline.group(1).strip().casefold() not in title.casefold():
+        return False
+    # The NPI record must independently report a license in this state.
+    return any(
+        _candidate_state(match.group(1)) == state
+        for match in re.finditer(r"^License:\s*[^\n(]+\(([^)]+)\)", notes, re.M)
+    )
+
+
 def _states(page: _Page) -> list[str]:
     text = re.sub(r"\s+", " ", " ".join(page.text))
     year = datetime.now(timezone.utc).year
@@ -204,6 +242,7 @@ def discover_with_diagnostics(candidate: dict, *, client: httpx.Client | None = 
                     continue
                 links = _page(search.text).links
                 profiles_checked = 0
+                relocated: dict[str, list[str]] = {}
                 for href in links[:150]:
                     if time.monotonic() >= deadline or profiles_checked >= 6:
                         break
@@ -225,6 +264,8 @@ def discover_with_diagnostics(candidate: dict, *, client: httpx.Client | None = 
                         continue
                     page = _page(profile.text)
                     if not _profile_matches(page, candidate):
+                        if _relocated_profile_matches(page, candidate):
+                            relocated[url] = _states(page)
                         if outcome["status"] != "no_current_dated_license":
                             outcome["status"] = "identity_mismatch"
                         continue
@@ -233,6 +274,12 @@ def discover_with_diagnostics(candidate: dict, *, client: httpx.Client | None = 
                         outcome["status"] = "verified"
                         return {"source": source, "source_url": url, "states": states}, diagnostics
                     outcome["status"] = "no_current_dated_license"
+                if len(relocated) == 1:
+                    url, states = next(iter(relocated.items()))
+                    outcome["status"] = "verified_relocated_same_state"
+                    return {"source": source, "source_url": url, "states": states}, diagnostics
+                if len(relocated) > 1:
+                    outcome["status"] = "ambiguous_relocated_profiles"
             except httpx.HTTPError as exc:
                 outcome["status"] = "network_error"
                 outcome["error_type"] = type(exc).__name__

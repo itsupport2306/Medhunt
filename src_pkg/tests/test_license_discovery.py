@@ -101,6 +101,83 @@ def test_same_npi_allows_changed_practice_city():
     })
 
 
+def test_unique_same_state_profile_survives_changed_practice_city():
+    candidate = {
+        "name": "Chisaokwu Duru", "location": "Detroit, MI", "source": "npino",
+        "source_id": "1003313875",
+        "notes": "Headline: Anesthesiology\nLicense: 4301506578 (Michigan)",
+    }
+
+    def respond(request):
+        if request.url.path == "/find_web/public_search/users":
+            return httpx.Response(200, text=(
+                '<a href="/pub/chisaokwu-duru-md">Profile</a>'
+                '<a href="/pub/other-duru-md">Other</a>'
+            ))
+        if request.url.path == "/pub/chisaokwu-duru-md":
+            return httpx.Response(200, text=(
+                "<title>Dr. Chisaokwu Duru, MD – Troy, MI | Anesthesiology</title>"
+                "<li>MI State Medical License 2018 - 2028</li>"
+            ))
+        if request.url.path == "/pub/other-duru-md":
+            return httpx.Response(200, text=(
+                "<title>Dr. Tochukwu Duru, MD – Troy, MI | Anesthesiology</title>"
+                "<li>MI State Medical License 2018 - 2028</li>"
+            ))
+        raise AssertionError(request.url)
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        evidence, diagnostics = license_discovery.discover_with_diagnostics(
+            candidate, client=client,
+        )
+    assert evidence["states"] == ["MI"]
+    assert diagnostics["sources"][0]["status"] == "verified_relocated_same_state"
+
+
+def test_changed_city_does_not_resolve_shortened_name_or_different_state():
+    candidate = {
+        "name": "David K Chen", "location": "Staten Island, NY", "source": "npino",
+        "source_id": "1003259466",
+        "notes": "Headline: Anesthesiology\nLicense: 25MA10208600 (New Jersey)",
+    }
+    page = license_discovery._page(
+        "<title>Dr. David Chen, MD – Hoboken, NJ | Anesthesiology</title>"
+        "<li>NJ State Medical License 2018 - 2028</li>"
+    )
+    assert not license_discovery._relocated_profile_matches(page, candidate)
+    assert not license_discovery._relocated_profile_matches(page, {
+        **candidate, "name": "David Chen",
+    })  # Candidate's recorded state is NY, not NJ.
+
+
+def test_changed_city_does_not_choose_between_two_matching_profiles():
+    candidate = {
+        "name": "Chisaokwu Duru", "location": "Detroit, MI", "source": "npino",
+        "source_id": "1003313875",
+        "notes": "Headline: Anesthesiology\nLicense: 4301506578 (Michigan)",
+    }
+
+    def respond(request):
+        if request.url.path == "/find_web/public_search/users":
+            return httpx.Response(200, text=(
+                '<a href="/pub/chisaokwu-duru-md-a">Profile A</a>'
+                '<a href="/pub/chisaokwu-duru-md-b">Profile B</a>'
+            ))
+        if request.url.path.startswith("/pub/chisaokwu-duru-md-"):
+            return httpx.Response(200, text=(
+                "<title>Dr. Chisaokwu Duru, MD – Troy, MI | Anesthesiology</title>"
+                "<li>MI State Medical License 2018 - 2028</li>"
+            ))
+        return httpx.Response(403)
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        evidence, diagnostics = license_discovery.discover_with_diagnostics(
+            candidate, client=client,
+        )
+    assert evidence == {}
+    assert diagnostics["sources"][0]["status"] == "ambiguous_relocated_profiles"
+
+
 def test_blocked_sites_are_reported_without_claiming_license():
     def respond(request):
         return httpx.Response(403)
