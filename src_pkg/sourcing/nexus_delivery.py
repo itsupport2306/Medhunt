@@ -417,6 +417,7 @@ def process_once() -> dict | None:
                 int(delivery["candidate_id"]), nexus_candidate_id,
                 operation=str(result.get("action") or "delivered"),
                 expected_lease_until=lease_until,
+                state_sync=result.get("state_sync"),
             )
         except Exception:  # remote write already succeeded; never retry blindly
             # A remote write has already succeeded. A conflicting local link or

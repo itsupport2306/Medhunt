@@ -2724,19 +2724,35 @@ def save_nexus_candidate_link(identity_key, candidate_id, nexus_candidate_id):
 
 def complete_nexus_delivery(
     delivery_id, identity_key, candidate_id, nexus_candidate_id, *, operation="",
-    expected_lease_until=None,
+    expected_lease_until=None, state_sync=None,
 ):
     """Atomically persist the remote identity link and acknowledge delivery."""
     now = time.time()
     with _conn() as connection:
         with connection.transaction():
+            delivery_row = connection.execute(
+                "SELECT license_discovery FROM nexus_deliveries WHERE id=?",
+                (int(delivery_id),),
+            ).fetchone()
+            try:
+                diagnostics = json.loads(
+                    dict(delivery_row).get("license_discovery", "{}") if delivery_row else "{}"
+                )
+            except (TypeError, ValueError):
+                diagnostics = {}
+            if not isinstance(diagnostics, dict):
+                diagnostics = {}
+            if isinstance(state_sync, dict):
+                diagnostics["state_sync"] = state_sync
             _save_nexus_candidate_link(
                 connection, identity_key, candidate_id, nexus_candidate_id, now=now,
             )
             lease_clause = ""
             args = [
                 str(nexus_candidate_id or "")[:120],
-                str(operation or "delivered")[:80], now, int(delivery_id),
+                str(operation or "delivered")[:80],
+                json.dumps(diagnostics, separators=(",", ":")),
+                now, int(delivery_id),
                 str(identity_key or "").strip(), int(candidate_id),
             ]
             if expected_lease_until is not None:
@@ -2745,7 +2761,7 @@ def complete_nexus_delivery(
             updated = connection.execute(
                 """UPDATE nexus_deliveries
                    SET status='succeeded',next_attempt_at=0,lease_until=0,
-                       nexus_candidate_id=?,operation=?,last_error='',updated=?
+                       nexus_candidate_id=?,operation=?,license_discovery=?,last_error='',updated=?
                    WHERE id=? AND status IN ('processing','writing')
                      AND identity_key=? AND candidate_id=?""" + lease_clause,
                 tuple(args),
@@ -2820,6 +2836,12 @@ def nexus_delivery_summary(candidate_ids, *, waiting_resume_ids=(), waiting_clas
     items = []
     for candidate_id in ordered_ids:
         delivery = latest.get(candidate_id)
+        try:
+            discovery = json.loads(delivery.get("license_discovery") or "{}") if delivery else {}
+        except (TypeError, ValueError):
+            discovery = {}
+        if not isinstance(discovery, dict):
+            discovery = {}
         status = str((delivery or {}).get("status") or "").casefold()
         if candidate_id in blocked or status == "already_in_nexus":
             group, reason = "already_in_nexus", "active_in_nexus"
@@ -2851,7 +2873,8 @@ def nexus_delivery_summary(candidate_ids, *, waiting_resume_ids=(), waiting_clas
             "status": reason if group == "already_in_nexus" else (status or reason),
             "reason": reason,
             "resume_saved": bool(resumes.get(candidate_id)),
-            "license_discovery": json.loads(delivery.get("license_discovery") or "{}") if delivery else {},
+            "license_discovery": discovery,
+            "state_sync": discovery.get("state_sync") if status == "succeeded" else None,
         })
     return {
         "selected": len(ordered_ids),

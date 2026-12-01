@@ -2675,7 +2675,26 @@ function nexusCandidateStatusMarkup(candidateId) {
   };
   const [state, label] = states[item.group] || ["failed", "Not parsed to Nexus"];
   const reason = item.reason && item.reason !== item.group ? ` title="${escapeHtml(item.reason.replaceAll("_", " "))}"` : "";
-  return `<div class="nexus-candidate-status ${state}" role="status"${reason}>${label}</div>`;
+  return `<div class="nexus-candidate-status ${state}" role="status"${reason}>${label}</div>`
+    + nexusLicenseStateMarkup(item);
+}
+
+function nexusLicenseStateMarkup(item) {
+  if (!["uploaded", "already_in_nexus"].includes(item?.group)) return "";
+  const sync = item.state_sync || {};
+  const kind = sync.record_type === "existing" ? "existing candidate" : "new candidate";
+  const codes = Array.isArray(sync.states) ? sync.states.filter((code) => /^[A-Z]{2}$/.test(code)) : [];
+  const suffix = codes.length ? ` (${escapeHtml(codes.join(", "))})` : "";
+  const labels = {
+    filled: `License states saved to Nexus for ${kind}${suffix}`,
+    already_present: `License states already present in Nexus for ${kind}${suffix}`,
+    no_evidence: "No current license state found; check manually",
+    unmapped: `License states could not be matched in Nexus${suffix}; check manually`,
+    existing_other: `Nexus has other states; discovered states were not added${suffix}. Check manually`,
+  };
+  const message = labels[sync.status] || "License state result unavailable; check manually";
+  const verified = ["filled", "already_present"].includes(sync.status);
+  return `<div class="nexus-license-state ${verified ? "verified" : "review"}" role="status">${message}</div>`;
 }
 
 function nexusDeliverySummaryMarkup() {

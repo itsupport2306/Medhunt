@@ -372,6 +372,9 @@ def test_existing_candidate_receives_only_missing_npi_and_license_states(monkeyp
     )
     assert result["action"] == "existing_fields_filled"
     assert result["nexus_candidate_id"] == "88"
+    assert result["state_sync"] == {
+        "status": "filled", "states": ["FL"], "record_type": "existing",
+    }
     assert patches == [{"npi": 1811979529}, {"preferredStateIds": [16609]}]
     assert remote["email"] == "old@example.test"
 
@@ -397,6 +400,7 @@ def test_existing_candidate_with_populated_fields_is_not_changed(monkeypatch):
     assert result["action"] == "existing_fields_filled"
     assert result["npi_updated"] is False
     assert result["states_updated"] is False
+    assert result["state_sync"]["status"] == "existing_other"
     assert calls == ["GET", "GET"]
 
 
@@ -443,6 +447,7 @@ def test_unlinked_candidate_is_created_with_whitelisted_trusted_fields():
         "matched_by": [],
         "resume_id": 7,
         "checksum_sha256": "a" * 64,
+        "state_sync": {"status": "no_evidence", "states": [], "record_type": "new"},
     }
 
 

@@ -4131,7 +4131,7 @@ def test_professional_capture_keeps_verified_lookup_identity_for_every_directory
             browser.close()
 
 
-def test_nexus_classification_selection_rejects_linked_candidate(monkeypatch):
+def test_nexus_classification_selection_skips_linked_candidate(monkeypatch):
     store.reset()
     monkeypatch.setattr(config, "NEXUS_SYNC_ENABLED", True)
     candidate_id = store.add_candidate("Raja Flores", "Columbus, OH", source="sharecare")
@@ -4139,6 +4139,7 @@ def test_nexus_classification_selection_rejects_linked_candidate(monkeypatch):
     delivery = store.get_nexus_delivery_for_resume(resume["id"])
     store.save_nexus_candidate_link(delivery["identity_key"], candidate_id, "9001")
     store.finish_nexus_delivery(delivery["id"], "succeeded", nexus_candidate_id="9001")
+    new_candidate_id = store.add_candidate("Nina Flores", "Columbus, OH", source="sharecare")
     monkeypatch.setattr(api_module.nexus_delivery, "supported_taxonomy_rows", lambda user: [
         {"offering": "Physician", "profession": "Physician",
          "specialty": "Hematology/Oncology"},
@@ -4178,11 +4179,30 @@ def test_nexus_classification_selection_rejects_linked_candidate(monkeypatch):
                 "profession": "Physician", "specialty": "Hematology/Oncology",
                 "recruiter_id": 57,
             })
-            assert valid.status_code == 409, valid.text
+            assert valid.status_code == 200, valid.text
+            assert valid.json()["saved"] == 0
+            assert valid.json()["skipped_existing"] == 1
+            mixed = await client.post("/candidates/nexus-classification/batch", json={
+                "candidate_ids": [candidate_id, new_candidate_id], "offering": "Physician",
+                "profession": "Physician", "specialty": "Hematology/Oncology",
+                "recruiter_id": 57,
+            })
+            assert mixed.status_code == 200, mixed.text
+            assert mixed.json()["saved"] == 1
+            assert mixed.json()["skipped_existing"] == 1
+            monkeypatch.setattr(api_module.ats_routing, "destination_for", lambda actor: "ceipal")
+            wrong_destination = await client.post("/candidates/nexus-classification/batch", json={
+                "candidate_ids": [new_candidate_id], "offering": "Physician",
+                "profession": "Physician", "specialty": "Hematology/Oncology",
+            })
+            assert wrong_destination.status_code == 409
+            assert wrong_destination.json()["detail"] == "Your organization is assigned to Ceipal."
 
     asyncio.run(exercise())
     route = store.get_candidate_ats_route(candidate_id, "local")
     assert route is None or "nexus_classification" not in route["eligibility"]
+    new_route = store.get_candidate_ats_route(new_candidate_id, "local")
+    assert new_route["eligibility"]["nexus_classification"]["specialty"] == "Hematology/Oncology"
     assert store.get_nexus_delivery_for_resume(resume["id"])["status"] == "succeeded"
 
 

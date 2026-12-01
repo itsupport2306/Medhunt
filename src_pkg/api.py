@@ -1358,10 +1358,7 @@ def set_nexus_classification(body: NexusClassificationIn, request: Request):
         candidate_id for candidate_id in candidate_ids
         if store.candidate_nexus_id(candidate_id)
     )
-    if existing_ids:
-        raise HTTPException(
-            409, "Remove candidates already in Nexus before setting classification.",
-        )
+    eligible_ids = [candidate_id for candidate_id in candidate_ids if candidate_id not in existing_ids]
     user_id = str(actor.get("sub") or "local")
     selected = {"offering": row.offering, "profession": row.profession,
                 "specialty": row.specialty}
@@ -1372,7 +1369,7 @@ def set_nexus_classification(body: NexusClassificationIn, request: Request):
         selected["recruiter_id"] = body.recruiter_id
     requeued = 0
     nexus_available = None
-    for candidate_id in candidate_ids:
+    for candidate_id in eligible_ids:
         route = store.get_candidate_ats_route(candidate_id, user_id)
         eligibility = dict((route or {}).get("eligibility") or {})
         eligibility.pop("nexus_classification_pending", None)
@@ -1385,7 +1382,17 @@ def set_nexus_classification(body: NexusClassificationIn, request: Request):
             candidate_id, user_id, enabled=nexus_available,
         )
         # Existing Nexus records are never reopened for a classification update.
-    return {"saved": len(candidate_ids), "requeued": requeued, "classification": selected}
+    result = {
+        "saved": len(eligible_ids), "requeued": requeued,
+        "skipped_existing": len(existing_ids), "classification": selected,
+    }
+    if existing_ids:
+        count = len(existing_ids)
+        result["warning"] = (
+            f"Classification saved for {len(eligible_ids)} profile(s); "
+            f"{count} already in Nexus skipped."
+        )
+    return result
 
 
 @app.get("/candidates")

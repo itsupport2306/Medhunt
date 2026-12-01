@@ -283,9 +283,10 @@ QUICK_SOURCER_TIMEOUT = max(10.0, float(os.getenv("QUICK_SOURCER_TIMEOUT", "150"
 CONTACT_LOOKUP_MAX_OUTSTANDING_PER_USER = max(
     1, min(80, int(os.getenv("CONTACT_LOOKUP_MAX_OUTSTANDING_PER_USER", "10"))),
 )
-# Hard cap across all Quick Sourcer lookup workers.
+# Hard cap across all Quick Sourcer lookup workers. This is the worker-slot
+# limit advertised by the Medhunt contact lookup control endpoint.
 CONTACT_LOOKUP_MAX_CONCURRENT = max(
-    1, min(80, int(os.getenv("CONTACT_LOOKUP_MAX_CONCURRENT", "80"))),
+    1, min(120, int(os.getenv("CONTACT_LOOKUP_MAX_CONCURRENT", "120"))),
 )
 # Halo's overnight Neon backfill shares the durable queue but may occupy only
 # this many slots. Interactive extension jobs can use every remaining slot and

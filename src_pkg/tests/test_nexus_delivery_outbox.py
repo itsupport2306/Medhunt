@@ -459,6 +459,7 @@ def test_worker_delivers_projected_contact_and_persists_link(monkeypatch):
         return {
             "action": "candidate_created",
             "nexus_candidate_id": 7001,
+            "state_sync": {"status": "filled", "states": ["GA"], "record_type": "new"},
         }
 
     monkeypatch.setattr(nexus_delivery.nexus_sync, "process_delivery", deliver)
@@ -476,6 +477,9 @@ def test_worker_delivers_projected_contact_and_persists_link(monkeypatch):
     delivery = store.get_nexus_delivery_for_resume(resume["id"])
     assert delivery["status"] == "succeeded"
     assert delivery["nexus_candidate_id"] == "7001"
+    assert store.nexus_delivery_summary([candidate_id])["items"][0]["state_sync"] == {
+        "status": "filled", "states": ["GA"], "record_type": "new",
+    }
     assert store.get_nexus_candidate_link(delivery["identity_key"])[
         "nexus_candidate_id"
     ] == "7001"

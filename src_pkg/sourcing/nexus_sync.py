@@ -2074,9 +2074,12 @@ def _update_preferred_license_states(
     identity: Mapping[str, Any],
     before_write: Callable[[str], None] | None = None,
     *, only_if_missing: bool = False,
+    outcome: dict[str, Any] | None = None,
 ) -> bool:
     """Merge evidenced license states into an existing Nexus preference list."""
     codes = identity.get("current_license_states") or []
+    if outcome is not None:
+        outcome.update({"status": "no_evidence", "states": list(codes)})
     if not codes:
         return False
     state_ids: set[int] = set()
@@ -2088,6 +2091,8 @@ def _update_preferred_license_states(
         except NexusPermanentError:
             continue
     if not state_ids:
+        if outcome is not None:
+            outcome["status"] = "unmapped"
         return False
     path = f"/api/api-integration/v1/candidates/{quote(str(candidate_id), safe='')}"
     remote = client.request("GET", path, operation="preferred state lookup").json()
@@ -2100,11 +2105,15 @@ def _update_preferred_license_states(
         int(value) for value in (remote_data.get("preferredStateIds") or [])
         if str(value).isdigit()
     }
+    if state_ids.issubset(existing):
+        if outcome is not None:
+            outcome["status"] = "already_present"
+        return False
     if only_if_missing and existing:
+        if outcome is not None:
+            outcome["status"] = "existing_other"
         return False
     combined = sorted(existing | state_ids)
-    if set(combined) == existing:
-        return False
     if before_write:
         before_write("preferred_state_update")
     client.request("PATCH", path, operation="preferred state update", write=True,
@@ -2119,6 +2128,8 @@ def _update_preferred_license_states(
             "Nexus did not retain the licensed state preferences.",
             operation="preferred state update",
         )
+    if outcome is not None:
+        outcome["status"] = "filled"
     return True
 
 
@@ -2201,16 +2212,18 @@ def process_delivery(
                 code="nexus_candidate_id_invalid",
             )
         if payload.get("reject_existing") is True:
+            state_outcome: dict[str, Any] = {}
             npi_updated = _update_missing_candidate_npi(
                 client, linked_candidate_id, identity.get("npi"), before_write=before_write,
             )
             states_updated = _update_preferred_license_states(
                 client, linked_candidate_id, identity, before_write=before_write,
-                only_if_missing=True,
+                only_if_missing=True, outcome=state_outcome,
             )
             return {
                 "status": "delivered", "action": "existing_fields_filled",
                 "npi_updated": npi_updated, "states_updated": states_updated,
+                "state_sync": {**state_outcome, "record_type": "existing"},
                 "nexus_candidate_id": linked_candidate_id,
                 "matched_by": ["stored_link"], "resume_id": resume_id,
                 "checksum_sha256": checksum,
@@ -2286,13 +2299,15 @@ def process_delivery(
             npi_updated = _update_missing_candidate_npi(
                 client, remote_id, identity.get("npi"), before_write=before_write,
             )
+            state_outcome = {}
             states_updated = _update_preferred_license_states(
                 client, remote_id, identity, before_write=before_write,
-                only_if_missing=True,
+                only_if_missing=True, outcome=state_outcome,
             )
             return {
                 "status": "delivered", "action": "existing_fields_filled",
                 "npi_updated": npi_updated, "states_updated": states_updated,
+                "state_sync": {**state_outcome, "record_type": "existing"},
                 "nexus_candidate_id": remote_id, "matched_by": matched_by,
                 "resume_id": resume_id, "checksum_sha256": checksum,
             }
@@ -2327,8 +2342,10 @@ def process_delivery(
             _update_missing_candidate_npi(
                 client, remote_id, identity.get("npi"), before_write=before_write,
             )
+            state_outcome = {}
             _update_preferred_license_states(
                 client, remote_id, identity, before_write=before_write,
+                outcome=state_outcome,
             )
             if after_create:
                 after_create(remote_id)
@@ -2356,6 +2373,7 @@ def process_delivery(
             "matched_by": [],
             "resume_id": resume_id,
             "checksum_sha256": checksum,
+            "state_sync": {**state_outcome, "record_type": "new"},
         }
         if classification_updated is not None:
             result["classification_updated"] = classification_updated
@@ -2394,8 +2412,10 @@ def process_delivery(
             code="nexus_created_npi_update_pending",
         ) from exc
     try:
+        state_outcome = {}
         _update_preferred_license_states(
             client, str(remote_candidate_id), identity, before_write=before_write,
+            outcome=state_outcome,
         )
     except NexusDeliveryError as exc:
         error = NexusIndeterminateError(
@@ -2415,6 +2435,7 @@ def process_delivery(
         "matched_by": [],
         "resume_id": resume_id,
         "checksum_sha256": checksum,
+        "state_sync": {**state_outcome, "record_type": "new"},
     }
     if classification_updated is not None:
         result["classification_updated"] = classification_updated

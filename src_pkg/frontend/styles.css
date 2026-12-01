@@ -1483,6 +1483,9 @@ body.extension-shell .indeed-candidate-list {
 .nexus-candidate-status.existing { border-color: #edb5aa; color: #ad2d1c; background: #fff1ee; }
 .nexus-candidate-status.failed { border-color: #e2b2ae; color: #a52720; background: #fff2f1; }
 .nexus-candidate-status.disabled { color: #66727a; background: #f0f3f4; }
+.nexus-license-state { grid-column: 2; font-size: 11px; line-height: 1.4; margin-top: 4px; }
+.nexus-license-state.verified { color: #14783b; }
+.nexus-license-state.review { color: #875d00; }
 .capture-row > .linkedin-pdf-tools,
 .capture-row:has(.capture-result:not(:empty)) > .linkedin-pdf-tools { grid-column: 2; }
 
