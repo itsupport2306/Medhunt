@@ -266,6 +266,98 @@ def test_dispatcher_claims_queue_in_batches_and_workers_finish(
         contact_lookup_queue.stop()
 
 
+def test_experimental_queue_submits_once_then_polls_and_saves_result(
+    quick_sourcer_enabled, monkeypatch,
+):
+    monkeypatch.setattr(config, "QUICK_SOURCER_USE_JOBS", True)
+    candidate_id = _candidate()
+    store.enqueue_contact_lookup_jobs("experimental-run", [candidate_id], "tester")
+    calls = []
+
+    def fake_call(method, path, body=None, **kwargs):
+        calls.append((method, path))
+        if method == "POST":
+            return {"job_id": "upstream-123", "status": "queued"}
+        return {"job_id": "upstream-123", "status": "completed", "result": FOUND_PAYLOAD}
+
+    monkeypatch.setattr(quick_sourcer_client, "_call", fake_call)
+    assert contact_lookup_queue.process_once()["status"] == "pending"
+    pending = store.list_contact_lookup_jobs("experimental-run", [candidate_id], "tester")["items"][0]
+    assert pending["result"]["upstream_job_id"] == "upstream-123"
+
+    # Make the poll due without waiting five seconds in a unit test.
+    with store._conn() as connection:
+        connection.execute(
+            "UPDATE contact_lookup_queue SET next_attempt_at=0 WHERE candidate_id=?",
+            (candidate_id,),
+        )
+    assert contact_lookup_queue.process_once()["status"] == "succeeded"
+    assert calls == [("POST", "/jobs"), ("GET", "/jobs/upstream-123")]
+    saved = store.get_candidate(candidate_id)
+    assert "joseph@example.test" in saved["emails"]
+    assert store.list_contact_lookup_jobs("experimental-run", [candidate_id], "tester")["items"][0]["status"] == "succeeded"
+
+
+def test_experimental_poll_error_does_not_submit_duplicate(
+    quick_sourcer_enabled, monkeypatch,
+):
+    monkeypatch.setattr(config, "QUICK_SOURCER_USE_JOBS", True)
+    candidate_id = _candidate()
+    store.enqueue_contact_lookup_jobs("poll-error-run", [candidate_id], "tester")
+    calls = []
+
+    def fake_call(method, path, body=None, **kwargs):
+        calls.append(method)
+        if method == "POST":
+            return {"job_id": "upstream-123", "status": "queued"}
+        raise httpx.TimeoutException("temporary poll failure")
+
+    monkeypatch.setattr(quick_sourcer_client, "_call", fake_call)
+    assert contact_lookup_queue.process_once()["status"] == "pending"
+    with store._conn() as connection:
+        connection.execute("UPDATE contact_lookup_queue SET next_attempt_at=0 WHERE candidate_id=?", (candidate_id,))
+    assert contact_lookup_queue.process_once()["status"] == "pending"
+    pending = store.list_contact_lookup_jobs("poll-error-run", [candidate_id], "tester")["items"][0]
+    assert pending["result"]["upstream_job_id"] == "upstream-123"
+    assert calls == ["POST", "GET"]
+
+
+def test_experimental_jobs_are_limited_to_named_test_users(
+    quick_sourcer_enabled, monkeypatch,
+):
+    store.reset()
+    store.upsert_user("tester-sub", email="tester@example.test")
+    store.upsert_user("regular-sub", email="regular@example.test")
+    monkeypatch.setattr(config, "QUICK_SOURCER_USE_JOBS", False)
+    monkeypatch.setattr(config, "QUICK_SOURCER_JOBS_USERS", {"tester@example.test"})
+    monkeypatch.setattr(config, "QUICK_SOURCER_JOBS_BASE_URL", "https://staging-api.radixsol.net/api/quick-sourcer/external")
+    monkeypatch.setattr(config, "QUICK_SOURCER_JOBS_API_KEY", "staging-key")
+
+    assert contact_lookup_queue._use_experimental_jobs({"requested_by": "tester-sub"})
+    assert not contact_lookup_queue._use_experimental_jobs({"requested_by": "regular-sub"})
+    assert contact_lookup_queue._use_experimental_jobs({
+        "requested_by": "regular-sub", "result": '{"upstream_job_id":"already-submitted"}',
+    })
+
+
+def test_experimental_requests_use_staging_url_and_key(
+    quick_sourcer_enabled, monkeypatch,
+):
+    monkeypatch.setattr(config, "QUICK_SOURCER_BASE_URL", "https://production.example.test/api")
+    monkeypatch.setattr(config, "QUICK_SOURCER_API_KEY", "production-key")
+    monkeypatch.setattr(config, "QUICK_SOURCER_JOBS_BASE_URL", "https://staging.example.test/api")
+    monkeypatch.setattr(config, "QUICK_SOURCER_JOBS_API_KEY", "staging-key")
+    captured = []
+
+    def fake_request(method, url, **kwargs):
+        captured.append((method, url, kwargs["headers"]["X-API-Key"]))
+        return httpx.Response(202, json={"job_id": "test-job"}, request=httpx.Request(method, url))
+
+    monkeypatch.setattr(quick_sourcer_client.httpx, "request", fake_request)
+    assert quick_sourcer_client.submit_lookup_job("Test Person", "Reston, VA") == "test-job"
+    assert captured == [("POST", "https://staging.example.test/api/jobs", "staging-key")]
+
+
 def test_do_not_contact_entries_are_still_suppressed(quick_sourcer_enabled, monkeypatch):
     _stub_api(monkeypatch, FOUND_PAYLOAD)
     candidate_id = _candidate()

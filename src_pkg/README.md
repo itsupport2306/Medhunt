@@ -435,6 +435,26 @@ after the full Insights/resume view appears.
 
 ## Candidate contact lookup (Quick Sourcer)
 
+### Limited experimental Hub rollout
+
+The queued contact lookup can send selected users to the staging Hub's durable
+`/jobs` endpoint. Set these variables on the Medhunt2 backend:
+
+```text
+QUICK_SOURCER_JOBS_BASE_URL=https://staging-api.radixsol.net/api/quick-sourcer/external
+QUICK_SOURCER_JOBS_API_KEY=<staging external API key>
+QUICK_SOURCER_JOBS_USERS=tester1@example.com,tester2@example.com
+```
+
+Only the listed authenticated users use staging jobs; everyone else keeps the
+current Quick Sourcer route. The existing version 50 extension continues to
+call Medhunt2, so no extension key or new ZIP is needed. An empty user list
+disables the rollout. `QUICK_SOURCER_USE_JOBS=1` enables jobs for every user
+and is intended only for an isolated test backend. Jobs stay in Medhunt2's
+queue while the Hub processes them, and Hub failures remain failures rather
+than being shown as no matches. Do not replace `QUICK_SOURCER_BASE_URL` or
+`QUICK_SOURCER_API_KEY` when enabling a limited rollout.
+
 Quick Sourcer answers the panel's candidate lookups. **Find contact details**
 on a selection, and **Enrich** on a single candidate, both call the Quick
 Sourcer external API on the Hub and store exactly what it returns — every

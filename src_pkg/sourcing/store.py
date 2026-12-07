@@ -4039,6 +4039,15 @@ def upsert_user(auth0_sub: str, *, email: str = "", name: str = "") -> dict:
     return dict(row)
 
 
+def get_user_identity(auth0_sub: str) -> dict | None:
+    with _conn() as connection:
+        row = connection.execute(
+            "SELECT auth0_sub,email,name FROM users WHERE auth0_sub=?",
+            (str(auth0_sub or "").strip()[:255],),
+        ).fetchone()
+    return dict(row) if row else None
+
+
 def record_enrichment_event(auth0_sub: str, candidate_id: int, status: str,
                             *, provider: str = "", run_id: str = "") -> None:
     """Attribute one enrichment attempt to the authenticated user."""

@@ -726,6 +726,12 @@ def enqueue_contact_lookups(body: ContactLookupBatchIn, request: Request):
     if not body.confirmed:
         raise HTTPException(400, "Confirm the selected candidates before queueing lookup.")
     user_id = str(actor.get("sub") or "local")
+    if config.QUICK_SOURCER_JOBS_USERS:
+        store.upsert_user(
+            user_id,
+            email=str(actor.get("email") or ""),
+            name=str(actor.get("name") or ""),
+        )
     newly_held = []
     if body.hold_nexus_classification and ats_routing.destination_for(actor) == "nexus":
         newly_held = _set_nexus_classification_hold(body.candidate_ids, user_id)

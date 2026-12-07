@@ -279,6 +279,14 @@ QUICK_SOURCER_BASE_URL = os.getenv(
     "QUICK_SOURCER_BASE_URL", "https://radixsol.net/api/quick-sourcer/external"
 ).strip().rstrip("/")
 QUICK_SOURCER_API_KEY = os.getenv("QUICK_SOURCER_API_KEY", "").strip()
+QUICK_SOURCER_USE_JOBS = os.getenv("QUICK_SOURCER_USE_JOBS", "0").strip().lower() in ("1", "true", "yes")
+QUICK_SOURCER_JOBS_BASE_URL = os.getenv("QUICK_SOURCER_JOBS_BASE_URL", "").strip().rstrip("/")
+QUICK_SOURCER_JOBS_API_KEY = os.getenv("QUICK_SOURCER_JOBS_API_KEY", "").strip()
+QUICK_SOURCER_JOBS_USERS = {
+    value.strip().casefold()
+    for value in os.getenv("QUICK_SOURCER_JOBS_USERS", "").split(",")
+    if value.strip()
+}
 QUICK_SOURCER_TIMEOUT = max(10.0, float(os.getenv("QUICK_SOURCER_TIMEOUT", "150")))
 CONTACT_LOOKUP_MAX_OUTSTANDING_PER_USER = max(
     1, min(80, int(os.getenv("CONTACT_LOOKUP_MAX_OUTSTANDING_PER_USER", "10"))),

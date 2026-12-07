@@ -359,7 +359,7 @@ def normalize(payload: dict | None) -> dict:
     return result
 
 
-def _call(method: str, path: str, payload: dict | None = None) -> dict:
+def _call(method: str, path: str, payload: dict | None = None, *, jobs: bool = False) -> dict:
     # Keep the configured timeout as one total budget. A gateway can return a
     # 502/503/504 early while the live-browser worker is being recycled; one
     # retry inside the remaining budget fixes that transient case without
@@ -376,9 +376,9 @@ def _call(method: str, path: str, payload: dict | None = None) -> dict:
             try:
                 response = httpx.request(
                     method,
-                    f"{config.QUICK_SOURCER_BASE_URL}{path}",
+                    f"{config.QUICK_SOURCER_JOBS_BASE_URL if jobs and config.QUICK_SOURCER_JOBS_BASE_URL else config.QUICK_SOURCER_BASE_URL}{path}",
                     json=payload,
-                    headers={"X-API-Key": config.QUICK_SOURCER_API_KEY},
+                    headers={"X-API-Key": config.QUICK_SOURCER_JOBS_API_KEY if jobs and config.QUICK_SOURCER_JOBS_API_KEY else config.QUICK_SOURCER_API_KEY},
                     timeout=remaining,
                 )
             except httpx.TransportError:
@@ -464,6 +464,50 @@ def find(name: str, location: str = "", candidate_id: int = 0,
         return result
     _remember(request_key, candidate_id, result)
     return result
+
+
+def submit_lookup_job(name: str, location: str = "") -> str:
+    """Submit one search to the experimental Hub without waiting for a browser."""
+    payload = _call("POST", "/jobs", {"name": _text(name), "location": _text(location)}, jobs=True)
+    job_id = str(payload.get("job_id") or "")
+    if not job_id:
+        raise ValueError("Quick Sourcer did not return a job ID")
+    return job_id
+
+
+def get_lookup_job(job_id: str) -> dict:
+    """Read the experimental Hub's durable search state."""
+    return _call("GET", f"/jobs/{job_id}", jobs=True)
+
+
+def complete_lookup_job(candidate_id: int, candidate: dict, payload: dict) -> dict:
+    """Apply a completed Hub job using the same normalization as /find."""
+    result = normalize(payload)
+    result["api_response"] = {"http_status": 200, "body": payload}
+    if result.get("status") == "found":
+        name = person_name.normalize_person_name(candidate.get("name") or "") or str(candidate.get("name") or "")
+        _remember(_request_key(name, str(candidate.get("location") or "")), candidate_id, result)
+    return apply_to_candidate(candidate_id, result)
+
+
+def cached_candidate_lookup(candidate_id: int, candidate: dict) -> dict | None:
+    """Use fresh trusted contacts or a found Quick Sourcer cache entry."""
+    verification = candidate.get("verification") or {}
+    if verification.get("source") != CONTACT_SOURCE:
+        saved = contact_access.project_candidate(candidate)
+        if saved.get("contacts_trusted") and (saved.get("emails") or saved.get("phones")):
+            return {
+                "status": "found", "cached": True,
+                "source": str(saved.get("contact_source") or "saved_contact"),
+                "emails": list(saved.get("emails") or []),
+                "phones": list(saved.get("phones") or []),
+                "phone_contacts": list(saved.get("phone_contacts") or []),
+                "addresses": list(saved.get("addresses") or []),
+                "resume_required": True, "location_match": None,
+            }
+    name = person_name.normalize_person_name(candidate.get("name") or "") or str(candidate.get("name") or "")
+    cached = _cached(_request_key(name, str(candidate.get("location") or "")))
+    return apply_to_candidate(candidate_id, cached) if cached else None
 
 
 def fetch(external_id: int, refresh: bool = False) -> dict:
@@ -626,21 +670,10 @@ def lookup_candidate(
         return {"status": "failed", "emails": [], "phones": [], "phone_contacts": [],
                 "resume_required": False, "location_match": None}
 
-    verification = candidate.get("verification") or {}
-    if not refresh and verification.get("source") != CONTACT_SOURCE:
-        saved = contact_access.project_candidate(candidate)
-        if saved.get("contacts_trusted") and (saved.get("emails") or saved.get("phones")):
-            return {
-                "status": "found",
-                "cached": True,
-                "source": str(saved.get("contact_source") or "saved_contact"),
-                "emails": list(saved.get("emails") or []),
-                "phones": list(saved.get("phones") or []),
-                "phone_contacts": list(saved.get("phone_contacts") or []),
-                "addresses": list(saved.get("addresses") or []),
-                "resume_required": True,
-                "location_match": None,
-            }
+    if not refresh:
+        cached = cached_candidate_lookup(candidate_id, candidate)
+        if cached:
+            return cached
 
     name = person_name.normalize_person_name(candidate.get("name") or "") or str(
         candidate.get("name") or ""

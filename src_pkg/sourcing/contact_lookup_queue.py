@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import queue
 import threading
@@ -24,6 +25,74 @@ _THREAD_LOCK = threading.Lock()
 # the user can decide whether to retry it. Halo backfill retains its retries.
 _EXTENSION_MAX_ATTEMPTS = 1
 _HALO_BACKFILL_MAX_ATTEMPTS = 3
+_UPSTREAM_POLL_SECONDS = 5.0
+
+
+def _use_experimental_jobs(job: dict) -> bool:
+    saved = job.get("result") or {}
+    if isinstance(saved, str):
+        try:
+            saved = json.loads(saved)
+        except ValueError:
+            saved = {}
+    if isinstance(saved, dict) and saved.get("upstream_job_id"):
+        return True
+    raw_user_id = str(job.get("requested_by") or "").strip()
+    user_id = raw_user_id.casefold()
+    identity = store.get_user_identity(raw_user_id) if raw_user_id and config.QUICK_SOURCER_JOBS_USERS else None
+    email = str((identity or {}).get("email") or "").strip().casefold()
+    return bool(
+        config.QUICK_SOURCER_USE_JOBS or (
+            (user_id in config.QUICK_SOURCER_JOBS_USERS or email in config.QUICK_SOURCER_JOBS_USERS)
+            and config.QUICK_SOURCER_JOBS_BASE_URL
+            and config.QUICK_SOURCER_JOBS_API_KEY
+        )
+    )
+
+
+def _experimental_job(job: dict, candidate: dict) -> dict | None:
+    """Advance a Hub job one step without occupying a worker while it runs."""
+    saved = job.get("result") or {}
+    if isinstance(saved, str):
+        try:
+            saved = json.loads(saved)
+        except ValueError:
+            saved = {}
+    upstream_id = str(saved.get("upstream_job_id") or "") if isinstance(saved, dict) else ""
+    if not upstream_id:
+        cached = quick_sourcer_client.cached_candidate_lookup(int(job["candidate_id"]), candidate)
+        if cached:
+            return cached
+        name = str(candidate.get("name") or "").strip()
+        if not name:
+            return {"status": "failed", "error": "Candidate name is missing."}
+        upstream_id = quick_sourcer_client.submit_lookup_job(name, str(candidate.get("location") or ""))
+    else:
+        try:
+            upstream = quick_sourcer_client.get_lookup_job(upstream_id)
+        except Exception as exc:
+            # A temporary polling failure must not submit a second live search.
+            store.finish_contact_lookup_job(
+                int(job["id"]), "retry", {"upstream_job_id": upstream_id},
+                error=f"poll_{type(exc).__name__}",
+                retry_at=time.time() + 15,
+            )
+            return None
+        state = str(upstream.get("status") or "").casefold()
+        if state == "completed":
+            payload = upstream.get("result")
+            if not isinstance(payload, dict):
+                return {"status": "failed", "error": "Lookup completed without a result."}
+            return quick_sourcer_client.complete_lookup_job(int(job["candidate_id"]), candidate, payload)
+        if state == "failed":
+            return {"status": "failed", "error": str(upstream.get("error") or "Lookup failed.")[:200]}
+        if state not in {"queued", "running"}:
+            return {"status": "failed", "error": "Lookup returned an unknown status."}
+    store.finish_contact_lookup_job(
+        int(job["id"]), "retry", {"upstream_job_id": upstream_id},
+        retry_at=time.time() + _UPSTREAM_POLL_SECONDS,
+    )
+    return None
 
 
 def _terminal(job: dict, status: str, result: dict) -> dict:
@@ -120,9 +189,14 @@ def _process_job(job: dict) -> dict:
                 candidate_id=candidate_id, status="processing", result={},
                 attempts=int(job.get("attempts") or 0),
             )
-        result = quick_sourcer_client.lookup_candidate(
-            candidate_id, candidate=candidate,
-        )
+        if _use_experimental_jobs(job):
+            result = _experimental_job(job, candidate)
+            if result is None:
+                return {"status": "pending", "job_id": int(job["id"])}
+        else:
+            result = quick_sourcer_client.lookup_candidate(
+                candidate_id, candidate=candidate,
+            )
         if result.get("status") == "failed":
             return _retry(job, "temporary_lookup_failure", result)
         if str(job.get("job_source") or "") == "halo_backfill":
