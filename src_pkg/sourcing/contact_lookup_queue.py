@@ -61,6 +61,7 @@ def _experimental_job(job: dict, candidate: dict) -> dict | None:
         except ValueError:
             saved = {}
     upstream_id = str(saved.get("upstream_job_id") or "") if isinstance(saved, dict) else ""
+    submitted_at = saved.get("hub_submitted_at") if isinstance(saved, dict) else None
     had_upstream_id = bool(upstream_id)
     if not upstream_id:
         if str(job.get("job_source") or "") != "experimental_extension":
@@ -71,13 +72,15 @@ def _experimental_job(job: dict, candidate: dict) -> dict | None:
         if not name:
             return {"status": "failed", "error": "Candidate name is missing."}
         upstream_id = quick_sourcer_client.submit_lookup_job(name, str(candidate.get("location") or ""))
+        submitted_at = time.time()
     else:
         try:
             upstream = quick_sourcer_client.get_lookup_job(upstream_id)
         except Exception as exc:
             # A temporary polling failure must not submit a second live search.
             store.finish_contact_lookup_job(
-                int(job["id"]), "retry", {"upstream_job_id": upstream_id},
+                int(job["id"]), "retry", {"upstream_job_id": upstream_id,
+                                           "hub_submitted_at": submitted_at},
                 error=f"poll_{type(exc).__name__}",
                 retry_at=time.time() + 15,
             )
@@ -93,19 +96,28 @@ def _experimental_job(job: dict, candidate: dict) -> dict | None:
             result["upstream_job_id"] = upstream_id
             result["upstream_status"] = state
             result["hub_attempts"] = upstream.get("attempts")
+            result["hub_submitted_at"] = submitted_at
+            result["hub_created_at"] = upstream.get("created_at")
+            result["hub_updated_at"] = upstream.get("updated_at")
             return result
         if state == "failed":
             return {"status": "failed", "error": str(upstream.get("error") or "Hub lookup failed.")[:200],
                     "upstream_job_id": upstream_id, "upstream_status": state,
-                    "hub_attempts": upstream.get("attempts")}
+                    "hub_attempts": upstream.get("attempts"),
+                    "hub_submitted_at": submitted_at,
+                    "hub_created_at": upstream.get("created_at"),
+                    "hub_updated_at": upstream.get("updated_at")}
         if state not in {"queued", "running"}:
             return {"status": "failed", "error": f"Hub returned unknown status: {state or 'empty'}.",
                     "upstream_job_id": upstream_id, "upstream_status": state,
-                    "hub_attempts": upstream.get("attempts")}
+                    "hub_attempts": upstream.get("attempts"),
+                    "hub_submitted_at": submitted_at}
     store.finish_contact_lookup_job(
         int(job["id"]), "retry", {"upstream_job_id": upstream_id,
                                     "upstream_status": state if had_upstream_id else "queued",
-                                    "hub_attempts": upstream.get("attempts") if had_upstream_id else None},
+                                    "hub_attempts": upstream.get("attempts") if had_upstream_id else None,
+                                    "hub_submitted_at": submitted_at,
+                                    "hub_created_at": upstream.get("created_at") if had_upstream_id else None},
         retry_at=time.time() + _UPSTREAM_POLL_SECONDS,
     )
     return None
@@ -163,7 +175,8 @@ def _retry(job: dict, reason: str, result: dict | None = None) -> dict:
         if failure.get("api_response") is not None:
             result["api_response"] = failure["api_response"]
         if str(job.get("job_source") or "") == "experimental_extension":
-            for key in ("upstream_job_id", "upstream_status", "hub_attempts"):
+            for key in ("upstream_job_id", "upstream_status", "hub_attempts",
+                        "hub_submitted_at", "hub_created_at", "hub_updated_at"):
                 if failure.get(key) is not None:
                     result[key] = failure[key]
         if str(job.get("job_source") or "") == "halo_backfill":

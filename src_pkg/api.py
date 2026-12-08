@@ -848,9 +848,16 @@ def _public_contact_lookup_job(item: dict) -> dict:
     if str(item.get("job_source") or "") == "experimental_extension":
         result["debug"] = {
             "route": "experimental_hub",
+            "run_id": str(item.get("run_id") or "")[:64],
+            "medhunt_created_at": item.get("created"),
+            "medhunt_updated_at": item.get("updated"),
+            "medhunt_worker_limit": config.CONTACT_LOOKUP_MAX_CONCURRENT,
             "hub_job_id": str(result.get("upstream_job_id") or ""),
             "hub_status": str(result.get("upstream_status") or ""),
             "hub_attempts": result.get("hub_attempts"),
+            "hub_submitted_at": result.get("hub_submitted_at"),
+            "hub_created_at": result.get("hub_created_at"),
+            "hub_updated_at": result.get("hub_updated_at"),
             "attempts": int(item.get("attempts") or 0),
             "last_error": str(item.get("last_error") or "")[:160],
         }

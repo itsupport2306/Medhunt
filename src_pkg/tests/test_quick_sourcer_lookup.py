@@ -278,7 +278,9 @@ def test_experimental_queue_submits_once_then_polls_and_saves_result(
         calls.append((method, path))
         if method == "POST":
             return {"job_id": "upstream-123", "status": "queued"}
-        return {"job_id": "upstream-123", "status": "completed", "result": FOUND_PAYLOAD}
+        return {"job_id": "upstream-123", "status": "completed", "result": FOUND_PAYLOAD,
+                "created_at": "2026-12-08T14:22:06+00:00",
+                "updated_at": "2026-12-08T14:24:21+00:00"}
 
     monkeypatch.setattr(quick_sourcer_client, "_call", fake_call)
     assert contact_lookup_queue.process_once()["status"] == "pending"
@@ -293,9 +295,46 @@ def test_experimental_queue_submits_once_then_polls_and_saves_result(
         )
     assert contact_lookup_queue.process_once()["status"] == "succeeded"
     assert calls == [("POST", "/jobs"), ("GET", "/jobs/upstream-123")]
+    completed = store.list_contact_lookup_jobs("experimental-run", [candidate_id], "tester")["items"][0]
+    assert completed["result"]["hub_submitted_at"] > 0
+    assert completed["result"]["hub_created_at"] == "2026-12-08T14:22:06+00:00"
+    assert completed["result"]["hub_updated_at"] == "2026-12-08T14:24:21+00:00"
     saved = store.get_candidate(candidate_id)
     assert "joseph@example.test" in saved["emails"]
     assert store.list_contact_lookup_jobs("experimental-run", [candidate_id], "tester")["items"][0]["status"] == "succeeded"
+
+
+def test_ten_experimental_jobs_all_submit_to_hub_in_one_claim_batch(
+    quick_sourcer_enabled, monkeypatch,
+):
+    monkeypatch.setattr(config, "CONTACT_LOOKUP_MAX_CONCURRENT", 10)
+    monkeypatch.setattr(config, "QUICK_SOURCER_JOBS_BASE_URL", "https://staging.example.test/api")
+    monkeypatch.setattr(config, "QUICK_SOURCER_JOBS_API_KEY", "staging-key")
+    store.reset()
+    candidate_ids = [
+        store.add_candidate(f"Person {index}", "Austin, Texas", source="indeed",
+                            source_id=f"experimental-batch-{index}")
+        for index in range(10)
+    ]
+    store.enqueue_contact_lookup_jobs(
+        "experimental-batch", candidate_ids, "tester",
+        per_user_limit=10, job_source="experimental_extension",
+    )
+    submitted = []
+    def submit(name, location):
+        submitted.append(name)
+        return f"hub-{len(submitted)}"
+    monkeypatch.setattr(quick_sourcer_client, "submit_lookup_job", submit)
+
+    claimed = store.claim_contact_lookup_jobs(10)
+    assert len(claimed) == 10
+    assert all(contact_lookup_queue._process_job(job)["status"] == "pending"
+               for job in claimed)
+    assert len(submitted) == 10
+    pending = store.list_contact_lookup_jobs(
+        "experimental-batch", candidate_ids, "tester",
+    )["items"]
+    assert len({item["result"]["upstream_job_id"] for item in pending}) == 10
 
 
 def test_experimental_poll_error_does_not_submit_duplicate(
@@ -408,15 +447,20 @@ def test_experimental_queue_route_marks_jobs_and_exposes_safe_debug(
 
     visible = api_module._public_contact_lookup_job({
         "id": 5, "job_key": "debug-job", "job_source": "experimental_extension",
+        "run_id": "debug-run", "created": 100.0, "updated": 250.0,
         "candidate_id": 123, "status": "failed", "attempts": 2,
         "last_error": "poll_TimeoutException",
         "result": {"status": "failed", "error": "Hub find returned HTTP 502 after 3 attempts.",
                    "upstream_job_id": "hub-123", "upstream_status": "failed",
-                   "hub_attempts": 3, "api_response": {"secret": "not public"}},
+                   "hub_attempts": 3, "hub_submitted_at": 120.0,
+                   "api_response": {"secret": "not public"}},
     })
     assert visible["result"]["error"] == "Hub find returned HTTP 502 after 3 attempts."
     assert visible["result"]["debug"]["hub_job_id"] == "hub-123"
     assert visible["result"]["debug"]["hub_attempts"] == 3
+    assert visible["result"]["debug"]["run_id"] == "debug-run"
+    assert visible["result"]["debug"]["medhunt_created_at"] == 100.0
+    assert visible["result"]["debug"]["hub_submitted_at"] == 120.0
     assert "api_response" not in visible["result"]
 
 
