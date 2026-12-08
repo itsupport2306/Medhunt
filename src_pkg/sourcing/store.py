@@ -3000,6 +3000,8 @@ def enqueue_contact_lookup_jobs(run_id: str, candidate_ids, requested_by: str = 
         else "experimental_extension" if str(job_source).casefold() == "experimental_extension"
         else "extension"
     )
+    # Medhunt1 shares this table and claims ordinary queued/retry rows. Keep
+    # experimental rows in private states so its older worker never takes them.
     normalized_priority = max(0, min(1000, int(priority)))
     refs = {int(key): str(value or "")[:200] for key, value in (external_refs or {}).items()}
     limit = None if bypass_user_limit else contact_lookup_user_limit(limit_override=per_user_limit)
@@ -3027,7 +3029,9 @@ def enqueue_contact_lookup_jobs(run_id: str, candidate_ids, requested_by: str = 
             ]
             active_row = connection.execute(
                 """SELECT COUNT(*) AS total FROM contact_lookup_queue
-                   WHERE requested_by=? AND status IN ('queued','retry','processing')""",
+                   WHERE requested_by=? AND status IN
+                     ('queued','retry','processing','experimental_queued',
+                      'experimental_retry','experimental_processing')""",
                 (owner,),
             ).fetchone()
             active = int((active_row and active_row["total"]) or 0)
@@ -3041,10 +3045,12 @@ def enqueue_contact_lookup_jobs(run_id: str, candidate_ids, requested_by: str = 
                          job_key,run_id,candidate_id,requested_by,delivery_target,
                          job_source,priority,external_ref,status,attempts,
                          next_attempt_at,lease_until,result,last_error,created,updated
-                       ) VALUES(?,?,?,?,?,?,?,?,'queued',0,0,0,'{}','',?,?)
+                       ) VALUES(?,?,?,?,?,?,?,?,?,0,0,0,'{}','',?,?)
                        ON CONFLICT(job_key) DO NOTHING""",
                     (job_key, normalized_run, candidate_id, owner, target, source,
-                     normalized_priority, refs.get(candidate_id, ""), now, now),
+                     normalized_priority, refs.get(candidate_id, ""),
+                     "experimental_queued" if source == "experimental_extension" else "queued",
+                     now, now),
                 )
     return list_contact_lookup_jobs(
         normalized_run, ordered_ids, requested_by=str(requested_by or ""),
@@ -3084,9 +3090,11 @@ def defer_contact_lookup_job(job_id: int, reason: str = "user_paused") -> None:
     with _conn() as connection:
         connection.execute(
             """UPDATE contact_lookup_queue
-               SET status='queued',attempts=CASE WHEN attempts>0 THEN attempts-1 ELSE 0 END,
+               SET status=CASE WHEN job_source='experimental_extension'
+                               THEN 'experimental_queued' ELSE 'queued' END,
+                   attempts=CASE WHEN attempts>0 THEN attempts-1 ELSE 0 END,
                    next_attempt_at=0,lease_until=0,last_error=?,updated=?
-               WHERE id=? AND status='processing'""",
+               WHERE id=? AND status IN ('processing','experimental_processing')""",
             (str(reason or "")[:1000], time.time(), int(job_id)),
         )
 
@@ -3108,7 +3116,9 @@ def list_contact_lookup_jobs(run_id: str, candidate_ids=None, requested_by: str 
         ).fetchall()
         active_rows = connection.execute(
             """SELECT id FROM contact_lookup_queue
-               WHERE status IN ('queued','retry','processing')
+               WHERE status IN ('queued','retry','processing',
+                                'experimental_queued','experimental_retry',
+                                'experimental_processing')
                ORDER BY priority DESC,created,id"""
         ).fetchall()
     positions = {int(row["id"]): index for index, row in enumerate(active_rows)}
@@ -3119,6 +3129,11 @@ def list_contact_lookup_jobs(run_id: str, candidate_ids=None, requested_by: str 
             item["result"] = json.loads(item.get("result") or "{}")
         except (TypeError, ValueError):
             item["result"] = {}
+        item["status"] = {
+            "experimental_queued": "queued",
+            "experimental_retry": "retry",
+            "experimental_processing": "processing",
+        }.get(item["status"], item["status"])
         item["position"] = positions.get(int(item["id"]), 0)
         items.append(item)
     return {
@@ -3149,14 +3164,18 @@ def claim_contact_lookup_jobs(
                 )
             connection.execute(
                 """UPDATE contact_lookup_queue
-                   SET status='retry',lease_until=0,next_attempt_at=?,updated=?,
+                   SET status=CASE WHEN job_source='experimental_extension'
+                                   THEN 'experimental_retry' ELSE 'retry' END,
+                       lease_until=0,next_attempt_at=?,updated=?,
                        last_error='worker_restarted'
-                   WHERE status='processing' AND lease_until<=?""",
+                   WHERE status IN ('processing','experimental_processing')
+                     AND lease_until<=?""",
                 (now, now, now),
             )
             active_count = _scalar(connection.execute(
                 """SELECT COUNT(*) FROM contact_lookup_queue
-                   WHERE status='processing' AND lease_until>?""", (now,),
+                   WHERE status IN ('processing','experimental_processing')
+                     AND lease_until>?""", (now,),
             )) or 0
             if int(active_count) >= concurrency_limit:
                 return []
@@ -3166,7 +3185,7 @@ def claim_contact_lookup_jobs(
                    WHERE status='processing' AND lease_until>?
                      AND job_source='halo_backfill'""", (now,),
             )) or 0
-            common = """q0.status IN ('queued','retry') AND q0.next_attempt_at<=?
+            common = """q0.next_attempt_at<=?
                      AND NOT EXISTS (
                        SELECT 1 FROM contact_lookup_controls control
                        WHERE control.requested_by=q0.requested_by AND control.paused=1
@@ -3174,6 +3193,9 @@ def claim_contact_lookup_jobs(
             extension_rows = connection.execute(
                 f"""SELECT q0.* FROM contact_lookup_queue q0
                    WHERE {common} AND q0.job_source<>'halo_backfill'
+                     AND (q0.status IN ('queued','retry') OR
+                          (q0.job_source='experimental_extension' AND
+                           q0.status IN ('experimental_queued','experimental_retry')))
                    ORDER BY q0.priority DESC,q0.created,q0.id LIMIT ?""",
                 (now, capacity),
             ).fetchall()
@@ -3197,8 +3219,11 @@ def claim_contact_lookup_jobs(
             for row in [*extension_rows, *backfill_rows]:
                 updated = connection.execute(
                     """UPDATE contact_lookup_queue
-                       SET status='processing',attempts=attempts+1,lease_until=?,updated=?
-                       WHERE id=? AND status IN ('queued','retry')""",
+                       SET status=CASE WHEN job_source='experimental_extension'
+                                       THEN 'experimental_processing' ELSE 'processing' END,
+                           attempts=attempts+1,lease_until=?,updated=?
+                       WHERE id=? AND status IN ('queued','retry',
+                                                'experimental_queued','experimental_retry')""",
                     (lease_until, now, int(row["id"])),
                 )
                 if updated.rowcount == 1:
@@ -3223,10 +3248,12 @@ def finish_contact_lookup_job(job_id: int, status: str, result=None, *, error: s
     with _conn() as connection:
         connection.execute(
             """UPDATE contact_lookup_queue
-               SET status=?,result=?,last_error=?,next_attempt_at=?,
-                   lease_until=0,updated=? WHERE id=? AND status='processing'""",
+               SET status=CASE WHEN job_source='experimental_extension' AND ?='retry'
+                               THEN 'experimental_retry' ELSE ? END,
+                   result=?,last_error=?,next_attempt_at=?,lease_until=0,updated=?
+               WHERE id=? AND status IN ('processing','experimental_processing')""",
             (
-                normalized, json.dumps(result or {}, separators=(",", ":")),
+                normalized, normalized, json.dumps(result or {}, separators=(",", ":")),
                 str(error or "")[:1000], max(0.0, float(retry_at or 0)),
                 time.time(), int(job_id),
             ),
@@ -3238,15 +3265,18 @@ def contact_lookup_queue_counts() -> dict:
     with _conn() as connection:
         row = connection.execute(
             """SELECT
-                 SUM(CASE WHEN status IN ('queued','retry') THEN 1 ELSE 0 END) AS queued,
-                 SUM(CASE WHEN status='processing' AND lease_until>? THEN 1 ELSE 0 END) AS processing,
+                 SUM(CASE WHEN status IN ('queued','retry','experimental_queued',
+                                          'experimental_retry') THEN 1 ELSE 0 END) AS queued,
+                 SUM(CASE WHEN status IN ('processing','experimental_processing')
+                           AND lease_until>? THEN 1 ELSE 0 END) AS processing,
                  SUM(CASE WHEN job_source='halo_backfill' AND status IN ('queued','retry') THEN 1 ELSE 0 END) AS backfill_queued,
                  SUM(CASE WHEN job_source='halo_backfill' AND status='processing' AND lease_until>? THEN 1 ELSE 0 END) AS backfill_processing
                FROM contact_lookup_queue""", (now, now),
         ).fetchone()
         processing_row = connection.execute(
             """SELECT job_key FROM contact_lookup_queue
-               WHERE status='processing' AND lease_until>?
+               WHERE status IN ('processing','experimental_processing')
+                 AND lease_until>?
                  AND job_source<>'halo_backfill'
                ORDER BY updated,id LIMIT 1""", (now,),
         ).fetchone()

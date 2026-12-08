@@ -337,6 +337,68 @@ def test_ten_experimental_jobs_all_submit_to_hub_in_one_claim_batch(
     assert len({item["result"]["upstream_job_id"] for item in pending}) == 10
 
 
+def test_experimental_queue_states_are_invisible_to_older_medhunt_worker(monkeypatch):
+    monkeypatch.setattr(config, "CONTACT_LOOKUP_MAX_CONCURRENT", 2)
+    store.reset()
+    experimental_id = store.add_candidate("Experimental Person", "Austin, Texas")
+    ordinary_id = store.add_candidate("Ordinary Person", "Austin, Texas")
+    store.enqueue_contact_lookup_jobs(
+        "isolated-run", [experimental_id], "tester", job_source="experimental_extension",
+    )
+    store.enqueue_contact_lookup_jobs("ordinary-run", [ordinary_id], "tester")
+
+    # Medhunt1's deployed claim predicate only recognizes queued/retry.
+    with store._conn() as connection:
+        old_worker_rows = connection.execute(
+            """SELECT candidate_id FROM contact_lookup_queue
+               WHERE status IN ('queued','retry') AND job_source<>'halo_backfill'"""
+        ).fetchall()
+    assert [row["candidate_id"] for row in old_worker_rows] == [ordinary_id]
+
+    claimed = store.claim_contact_lookup_jobs(2)
+    assert {job["candidate_id"] for job in claimed} == {experimental_id, ordinary_id}
+    experimental = next(job for job in claimed if job["candidate_id"] == experimental_id)
+    ordinary = next(job for job in claimed if job["candidate_id"] == ordinary_id)
+    store.finish_contact_lookup_job(ordinary["id"], "not_found", {"status": "not_found"})
+    assert store.list_contact_lookup_jobs("ordinary-run", [ordinary_id], "tester")["items"][0]["status"] == "not_found"
+    assert store.contact_lookup_queue_counts()["processing"] == 1
+    with store._conn() as connection:
+        status = connection.execute(
+            "SELECT status FROM contact_lookup_queue WHERE id=?", (experimental["id"],),
+        ).fetchone()["status"]
+    assert status == "experimental_processing"
+
+    store.finish_contact_lookup_job(
+        experimental["id"], "retry", {"upstream_job_id": "hub-test"}, retry_at=0,
+    )
+    assert store.list_contact_lookup_jobs("isolated-run", [experimental_id], "tester")["items"][0]["status"] == "retry"
+    with store._conn() as connection:
+        status = connection.execute(
+            "SELECT status FROM contact_lookup_queue WHERE id=?", (experimental["id"],),
+        ).fetchone()["status"]
+    assert status == "experimental_retry"
+    assert store.contact_lookup_queue_counts()["queued"] == 1
+    reclaimed = store.claim_contact_lookup_jobs(2)
+    assert any(job["candidate_id"] == experimental_id for job in reclaimed)
+    store.defer_contact_lookup_job(experimental["id"])
+    with store._conn() as connection:
+        status = connection.execute(
+            "SELECT status FROM contact_lookup_queue WHERE id=?", (experimental["id"],),
+        ).fetchone()["status"]
+    assert status == "experimental_queued"
+    reclaimed = store.claim_contact_lookup_jobs(2)
+    assert any(job["candidate_id"] == experimental_id for job in reclaimed)
+    with store._conn() as connection:
+        connection.execute(
+            "UPDATE contact_lookup_queue SET lease_until=0 WHERE id=?", (experimental["id"],),
+        )
+    reclaimed = store.claim_contact_lookup_jobs(2)
+    assert any(job["candidate_id"] == experimental_id for job in reclaimed)
+    store.finish_contact_lookup_job(experimental["id"], "succeeded", {"status": "found"})
+    assert store.list_contact_lookup_jobs("isolated-run", [experimental_id], "tester")["items"][0]["status"] == "succeeded"
+    assert store.contact_lookup_queue_counts()["processing"] == 0
+
+
 def test_experimental_poll_error_does_not_submit_duplicate(
     quick_sourcer_enabled, monkeypatch,
 ):
