@@ -29,6 +29,8 @@ _UPSTREAM_POLL_SECONDS = 5.0
 
 
 def _use_experimental_jobs(job: dict) -> bool:
+    if str(job.get("job_source") or "") == "experimental_extension":
+        return True
     saved = job.get("result") or {}
     if isinstance(saved, str):
         try:
@@ -59,10 +61,12 @@ def _experimental_job(job: dict, candidate: dict) -> dict | None:
         except ValueError:
             saved = {}
     upstream_id = str(saved.get("upstream_job_id") or "") if isinstance(saved, dict) else ""
+    had_upstream_id = bool(upstream_id)
     if not upstream_id:
-        cached = quick_sourcer_client.cached_candidate_lookup(int(job["candidate_id"]), candidate)
-        if cached:
-            return cached
+        if str(job.get("job_source") or "") != "experimental_extension":
+            cached = quick_sourcer_client.cached_candidate_lookup(int(job["candidate_id"]), candidate)
+            if cached:
+                return cached
         name = str(candidate.get("name") or "").strip()
         if not name:
             return {"status": "failed", "error": "Candidate name is missing."}
@@ -82,14 +86,26 @@ def _experimental_job(job: dict, candidate: dict) -> dict | None:
         if state == "completed":
             payload = upstream.get("result")
             if not isinstance(payload, dict):
-                return {"status": "failed", "error": "Lookup completed without a result."}
-            return quick_sourcer_client.complete_lookup_job(int(job["candidate_id"]), candidate, payload)
+                return {"status": "failed", "error": "Hub completed without a result.",
+                        "upstream_job_id": upstream_id, "upstream_status": state,
+                        "hub_attempts": upstream.get("attempts")}
+            result = quick_sourcer_client.complete_lookup_job(int(job["candidate_id"]), candidate, payload)
+            result["upstream_job_id"] = upstream_id
+            result["upstream_status"] = state
+            result["hub_attempts"] = upstream.get("attempts")
+            return result
         if state == "failed":
-            return {"status": "failed", "error": str(upstream.get("error") or "Lookup failed.")[:200]}
+            return {"status": "failed", "error": str(upstream.get("error") or "Hub lookup failed.")[:200],
+                    "upstream_job_id": upstream_id, "upstream_status": state,
+                    "hub_attempts": upstream.get("attempts")}
         if state not in {"queued", "running"}:
-            return {"status": "failed", "error": "Lookup returned an unknown status."}
+            return {"status": "failed", "error": f"Hub returned unknown status: {state or 'empty'}.",
+                    "upstream_job_id": upstream_id, "upstream_status": state,
+                    "hub_attempts": upstream.get("attempts")}
     store.finish_contact_lookup_job(
-        int(job["id"]), "retry", {"upstream_job_id": upstream_id},
+        int(job["id"]), "retry", {"upstream_job_id": upstream_id,
+                                    "upstream_status": state if had_upstream_id else "queued",
+                                    "hub_attempts": upstream.get("attempts") if had_upstream_id else None},
         retry_at=time.time() + _UPSTREAM_POLL_SECONDS,
     )
     return None
@@ -146,6 +162,10 @@ def _retry(job: dict, reason: str, result: dict | None = None) -> dict:
         }
         if failure.get("api_response") is not None:
             result["api_response"] = failure["api_response"]
+        if str(job.get("job_source") or "") == "experimental_extension":
+            for key in ("upstream_job_id", "upstream_status", "hub_attempts"):
+                if failure.get(key) is not None:
+                    result[key] = failure[key]
         if str(job.get("job_source") or "") == "halo_backfill":
             try:
                 healthboard_auth.report_halo_profile_backfill(
@@ -173,7 +193,10 @@ def _process_job(job: dict) -> dict:
     if store.contact_lookup_paused(str(job.get("requested_by") or "")):
         store.defer_contact_lookup_job(int(job["id"]))
         return {"status": "paused", "job_id": int(job["id"])}
-    if not quick_sourcer_client.configured():
+    if str(job.get("job_source") or "") == "experimental_extension":
+        if not (config.QUICK_SOURCER_JOBS_BASE_URL and config.QUICK_SOURCER_JOBS_API_KEY):
+            return _retry(job, "experimental_hub_unconfigured")
+    elif not quick_sourcer_client.configured():
         return _retry(job, "lookup_provider_unavailable")
     candidate = store.get_candidate(candidate_id)
     if not candidate:

@@ -340,6 +340,75 @@ def test_experimental_jobs_are_limited_to_named_test_users(
     })
 
 
+def test_experimental_extension_forces_staging_job_without_cached_fallback(
+    quick_sourcer_enabled, monkeypatch,
+):
+    monkeypatch.setattr(config, "QUICK_SOURCER_USE_JOBS", False)
+    monkeypatch.setattr(config, "QUICK_SOURCER_JOBS_USERS", set())
+    monkeypatch.setattr(config, "QUICK_SOURCER_JOBS_BASE_URL", "https://staging.example.test/api")
+    monkeypatch.setattr(config, "QUICK_SOURCER_JOBS_API_KEY", "staging-key")
+    candidate_id = _candidate()
+    store.enqueue_contact_lookup_jobs(
+        "forced-experiment-run", [candidate_id], "tester",
+        job_source="experimental_extension",
+    )
+    monkeypatch.setattr(
+        quick_sourcer_client, "cached_candidate_lookup",
+        lambda *args: (_ for _ in ()).throw(AssertionError("cache must not bypass Hub")),
+    )
+    calls = []
+    monkeypatch.setattr(
+        quick_sourcer_client, "submit_lookup_job",
+        lambda name, location: calls.append((name, location)) or "hub-test-job",
+    )
+
+    assert contact_lookup_queue.process_once()["status"] == "pending"
+    job = store.list_contact_lookup_jobs(
+        "forced-experiment-run", [candidate_id], "tester",
+    )["items"][0]
+    assert job["job_source"] == "experimental_extension"
+    assert job["result"]["upstream_job_id"] == "hub-test-job"
+    assert len(calls) == 1
+
+
+def test_experimental_queue_route_marks_jobs_and_exposes_safe_debug(
+    quick_sourcer_enabled, monkeypatch,
+):
+    monkeypatch.setattr(config, "QUICK_SOURCER_JOBS_USERS", set())
+    monkeypatch.setattr(config, "QUICK_SOURCER_JOBS_BASE_URL", "https://staging.example.test/api")
+    monkeypatch.setattr(config, "QUICK_SOURCER_JOBS_API_KEY", "staging-key")
+    monkeypatch.setattr(api_module, "_request_user", lambda request: {"sub": "tester"})
+    monkeypatch.setattr(api_module.ats_routing, "destination_for", lambda actor: "nexus")
+    monkeypatch.setattr(
+        api_module.healthboard_auth, "medhunt_contact_lookup_limit", lambda user_id: 10,
+    )
+    captured = []
+    monkeypatch.setattr(
+        store, "enqueue_contact_lookup_jobs",
+        lambda *args, **kwargs: captured.append(kwargs) or [],
+    )
+    body = api_module.ContactLookupBatchIn(
+        candidate_ids=[123], run_id="debug-run", confirmed=True,
+    )
+
+    response = api_module.enqueue_experimental_contact_lookups(body, None)
+    assert response["status"] == "queued"
+    assert captured[0]["job_source"] == "experimental_extension"
+
+    visible = api_module._public_contact_lookup_job({
+        "id": 5, "job_key": "debug-job", "job_source": "experimental_extension",
+        "candidate_id": 123, "status": "failed", "attempts": 2,
+        "last_error": "poll_TimeoutException",
+        "result": {"status": "failed", "error": "Hub find returned HTTP 502 after 3 attempts.",
+                   "upstream_job_id": "hub-123", "upstream_status": "failed",
+                   "hub_attempts": 3, "api_response": {"secret": "not public"}},
+    })
+    assert visible["result"]["error"] == "Hub find returned HTTP 502 after 3 attempts."
+    assert visible["result"]["debug"]["hub_job_id"] == "hub-123"
+    assert visible["result"]["debug"]["hub_attempts"] == 3
+    assert "api_response" not in visible["result"]
+
+
 def test_experimental_requests_use_staging_url_and_key(
     quick_sourcer_enabled, monkeypatch,
 ):

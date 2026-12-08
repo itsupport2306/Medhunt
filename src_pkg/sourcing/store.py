@@ -2995,7 +2995,11 @@ def enqueue_contact_lookup_jobs(run_id: str, candidate_ids, requested_by: str = 
     ordered_ids = list(dict.fromkeys(int(value) for value in candidate_ids or []))
     owner = str(requested_by or "")[:200]
     target = "ceipal" if str(delivery_target or "").casefold() == "ceipal" else "nexus"
-    source = "halo_backfill" if str(job_source).casefold() == "halo_backfill" else "extension"
+    source = (
+        "halo_backfill" if str(job_source).casefold() == "halo_backfill"
+        else "experimental_extension" if str(job_source).casefold() == "experimental_extension"
+        else "extension"
+    )
     normalized_priority = max(0, min(1000, int(priority)))
     refs = {int(key): str(value or "")[:200] for key, value in (external_refs or {}).items()}
     limit = None if bypass_user_limit else contact_lookup_user_limit(limit_override=per_user_limit)

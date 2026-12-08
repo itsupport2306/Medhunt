@@ -722,7 +722,20 @@ def ceipal_delivery_summary(body: NexusDeliverySummaryIn, request: Request):
 
 @app.post("/contact-lookup/queue")
 def enqueue_contact_lookups(body: ContactLookupBatchIn, request: Request):
+    return _enqueue_contact_lookups(body, request, job_source="extension")
+
+
+@app.post("/contact-lookup/queue/experimental")
+def enqueue_experimental_contact_lookups(body: ContactLookupBatchIn, request: Request):
+    return _enqueue_contact_lookups(body, request, job_source="experimental_extension")
+
+
+def _enqueue_contact_lookups(body: ContactLookupBatchIn, request: Request, *, job_source: str):
     actor = _request_user(request)
+    if job_source == "experimental_extension" and not (
+        config.QUICK_SOURCER_JOBS_BASE_URL and config.QUICK_SOURCER_JOBS_API_KEY
+    ):
+        raise HTTPException(503, "Experimental Quick Sourcer Hub is not configured.")
     if not body.confirmed:
         raise HTTPException(400, "Confirm the selected candidates before queueing lookup.")
     user_id = str(actor.get("sub") or "local")
@@ -740,6 +753,7 @@ def enqueue_contact_lookups(body: ContactLookupBatchIn, request: Request):
             body.run_id, body.candidate_ids, user_id,
             delivery_target=ats_routing.destination_for(actor),
             per_user_limit=healthboard_auth.medhunt_contact_lookup_limit(user_id),
+            job_source=job_source,
         )
     except store.ContactLookupQueueLimitError as exc:
         for candidate_id in newly_held:
@@ -831,6 +845,15 @@ def _public_contact_lookup_job(item: dict) -> dict:
     ).hexdigest()[:12].upper()
     result = dict(item.get("result") or {})
     result.pop("api_response", None)
+    if str(item.get("job_source") or "") == "experimental_extension":
+        result["debug"] = {
+            "route": "experimental_hub",
+            "hub_job_id": str(result.get("upstream_job_id") or ""),
+            "hub_status": str(result.get("upstream_status") or ""),
+            "hub_attempts": result.get("hub_attempts"),
+            "attempts": int(item.get("attempts") or 0),
+            "last_error": str(item.get("last_error") or "")[:160],
+        }
     return {
         "request_id": request_id,
         **{
