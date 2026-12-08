@@ -275,7 +275,8 @@ def normalize(payload: dict | None) -> dict:
     if not provider_found and not has_record_data:
         return _empty(
             "error",
-            "Quick Sourcer response did not include a found result or record data.",
+            _text(source_payload.get("error") or source_payload.get("detail"))[:300]
+            or "Quick Sourcer response did not include a found result or record data.",
         )
 
     summary = source_payload.get("summary") or {}
@@ -596,6 +597,8 @@ def public_lookup_result(result: dict | None) -> dict:
         "resume_required": bool(status == "found" and has_usable_contact),
         "location_match": None,
     }
+    if source.get("error"):
+        public["error"] = str(source["error"])[:300]
     if source.get("api_response") is not None:
         public["api_response"] = source["api_response"]
     return public

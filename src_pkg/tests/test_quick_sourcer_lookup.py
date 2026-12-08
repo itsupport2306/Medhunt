@@ -371,6 +371,17 @@ def test_experimental_extension_forces_staging_job_without_cached_fallback(
     assert len(calls) == 1
 
 
+def test_failed_hub_payload_keeps_its_error_for_the_extension(monkeypatch):
+    candidate_id = _candidate("Error Example", "Columbus, Ohio")
+    result = quick_sourcer_client.complete_lookup_job(
+        candidate_id,
+        store.get_candidate(candidate_id),
+        {"error": "Laptop browser timed out before returning a result."},
+    )
+    assert result["status"] == "failed"
+    assert result["error"] == "Laptop browser timed out before returning a result."
+
+
 def test_experimental_queue_route_marks_jobs_and_exposes_safe_debug(
     quick_sourcer_enabled, monkeypatch,
 ):
