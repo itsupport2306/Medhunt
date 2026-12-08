@@ -204,6 +204,7 @@ def _process_job(job: dict) -> dict:
             "status": "failed", "emails": [], "phones": [],
             "phone_contacts": [], "resume_required": False,
             "location_match": None,
+            "error": "Candidate record is missing from Medhunt2.",
         })
     try:
         if str(job.get("job_source") or "") == "halo_backfill":
