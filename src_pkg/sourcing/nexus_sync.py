@@ -2133,6 +2133,23 @@ def _update_preferred_license_states(
     return True
 
 
+def _has_doximity_license_evidence(
+    payload: Mapping[str, Any], identity: Mapping[str, Any],
+) -> bool:
+    """Allow merging only states verified from a current Doximity license."""
+    if not identity.get("current_license_states"):
+        return False
+    candidate = payload.get("candidate") if isinstance(payload.get("candidate"), Mapping) else payload
+    if str(candidate.get("source") or "").casefold() == "doximity" and _current_license_states(candidate):
+        return True
+    discovery = payload.get("license_discovery")
+    return (
+        isinstance(discovery, Mapping)
+        and str(discovery.get("source") or "").casefold() == "doximity"
+        and bool(set(identity["current_license_states"]) & set(discovery.get("states") or []))
+    )
+
+
 _THREAD_CLIENT = threading.local()
 
 
@@ -2194,6 +2211,7 @@ def process_delivery(
         )
 
     identity = _trusted_identity(payload)
+    merge_existing_doximity_states = _has_doximity_license_evidence(payload, identity)
     resume = _resume_metadata(payload)
     filename = _safe_filename(resume.get("filename") or payload.get("filename"))
     checksum = str(
@@ -2218,7 +2236,7 @@ def process_delivery(
             )
             states_updated = _update_preferred_license_states(
                 client, linked_candidate_id, identity, before_write=before_write,
-                only_if_missing=True, outcome=state_outcome,
+                only_if_missing=not merge_existing_doximity_states, outcome=state_outcome,
             )
             return {
                 "status": "delivered", "action": "existing_fields_filled",
@@ -2302,7 +2320,7 @@ def process_delivery(
             state_outcome = {}
             states_updated = _update_preferred_license_states(
                 client, remote_id, identity, before_write=before_write,
-                only_if_missing=True, outcome=state_outcome,
+                only_if_missing=not merge_existing_doximity_states, outcome=state_outcome,
             )
             return {
                 "status": "delivered", "action": "existing_fields_filled",

@@ -379,17 +379,21 @@ def test_existing_candidate_receives_only_missing_npi_and_license_states(monkeyp
     assert remote["email"] == "old@example.test"
 
 
-def test_existing_candidate_with_populated_fields_is_not_changed(monkeypatch):
+def test_existing_candidate_merges_verified_doximity_state_without_changing_other_fields(monkeypatch):
     monkeypatch.setattr(nexus_sync, "_exact_master_id", lambda *_args, **_kwargs: 16609)
     calls = []
+    remote = {"candidateId": 88, "npi": 1811979529,
+              "preferredStateIds": [16615], "email": "old@example.test"}
     def handler(request):
         calls.append(request.method)
         if request.method == "GET":
-            return httpx.Response(200, json={
-                "candidateId": 88, "npi": 1811979529,
-                "preferredStateIds": [16615],
-            })
-        raise AssertionError("Populated Nexus fields must not be patched")
+            return httpx.Response(200, json=remote)
+        if request.method == "PATCH":
+            patch = json.loads(request.content)
+            assert patch == {"preferredStateIds": [16609, 16615]}
+            remote.update(patch)
+            return httpx.Response(200, json={"id": 88})
+        raise AssertionError(request.url)
     payload = _payload(source="npino", source_id="1811979529")
     payload["reject_existing"] = True
     payload["nexus_candidate_id"] = "88"
@@ -399,9 +403,63 @@ def test_existing_candidate_with_populated_fields_is_not_changed(monkeypatch):
     )
     assert result["action"] == "existing_fields_filled"
     assert result["npi_updated"] is False
+    assert result["states_updated"] is True
+    assert result["state_sync"]["status"] == "filled"
+    assert calls == ["GET", "GET", "PATCH", "GET"]
+    assert remote["email"] == "old@example.test"
+
+
+def test_existing_candidate_keeps_populated_states_without_doximity_evidence(monkeypatch):
+    monkeypatch.setattr(nexus_sync, "_exact_master_id", lambda *_args, **_kwargs: 16609)
+    calls = []
+    def handler(request):
+        calls.append(request.method)
+        if request.method == "GET":
+            return httpx.Response(200, json={
+                "candidateId": 88, "npi": 1811979529,
+                "preferredStateIds": [16615],
+            })
+        raise AssertionError("Non-Doximity evidence must not alter populated Nexus states")
+    payload = _payload(source="npino", source_id="1811979529")
+    payload["reject_existing"] = True
+    payload["nexus_candidate_id"] = "88"
+    payload["license_discovery"] = {"source": "healthgrades", "states": ["FL"]}
+    result = nexus_sync.process_delivery(
+        payload, PDF, settings=_settings(), client=_client(_settings(), handler),
+    )
     assert result["states_updated"] is False
     assert result["state_sync"]["status"] == "existing_other"
     assert calls == ["GET", "GET"]
+
+
+def test_unlinked_existing_candidate_merges_verified_doximity_state(monkeypatch):
+    monkeypatch.setattr(nexus_sync, "_exact_master_id", lambda *_args, **_kwargs: 16609)
+    remote = {"candidateId": 88, "npi": 1811979529,
+              "preferredStateIds": [16615]}
+    patches = []
+    def handler(request):
+        if request.url.path.endswith("/candidates/search"):
+            return httpx.Response(200, json={"records": [
+                {"candidateId": 88, "firstName": "Jane", "lastName": "Example"}
+            ]})
+        if request.method == "GET":
+            return httpx.Response(200, json=remote)
+        if request.method == "PATCH":
+            patch = json.loads(request.content)
+            patches.append(patch)
+            remote.update(patch)
+            return httpx.Response(200, json={"id": 88})
+        raise AssertionError(request.url)
+    payload = _payload(source="npino", source_id="1811979529")
+    payload["reject_existing"] = True
+    payload["license_discovery"] = {"source": "doximity", "states": ["FL"]}
+    result = nexus_sync.process_delivery(
+        payload, PDF, settings=_settings(), client=_client(_settings(), handler),
+    )
+    assert result["action"] == "existing_fields_filled"
+    assert result["states_updated"] is True
+    assert result["state_sync"]["status"] == "filled"
+    assert patches == [{"preferredStateIds": [16609, 16615]}]
 
 
 def test_unlinked_candidate_is_created_with_whitelisted_trusted_fields():
