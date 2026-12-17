@@ -540,6 +540,7 @@ _POSTGRES_REQUIRED_COLUMNS = {
     "resume_extractions": ("candidate_id",),
     "provider_lookups": ("candidate_id",),
     "lookup_run_items": ("candidate_id",),
+    "api_request_activity": ("input_summary", "output_summary"),
     "nexus_candidate_links": ("candidate_id",),
     "contact_lookup_queue": ("delivery_target", "job_source", "priority", "external_ref"),
     "resume_capture_locks": ("candidate_id",),
