@@ -1,4 +1,4 @@
-"""Administrator lookup diagnostics keep raw responses out of list results."""
+"""Public lookup summaries hide candidate data; saved responses remain private."""
 import json
 import asyncio
 from types import SimpleNamespace
@@ -14,7 +14,7 @@ def _request(role):
     return SimpleNamespace(state=SimpleNamespace(user={"sub": "test-user", "role": role}))
 
 
-def test_experimental_lookup_diagnostics_require_admin_and_hide_raw_list(monkeypatch):
+def test_experimental_lookup_diagnostics_hide_raw_list_and_protect_detail(monkeypatch):
     monkeypatch.setattr(api.healthboard_auth, "enabled", lambda: True)
     store.reset()
     candidate_id = store.add_candidate("Example Person", "Austin, TX", source="indeed")
@@ -30,26 +30,37 @@ def test_experimental_lookup_diagnostics_require_admin_and_hide_raw_list(monkeyp
         }},
     })
 
-    with pytest.raises(api.HTTPException) as denied:
-        api.diagnostics_lookups(_request("recruiter"))
-    assert denied.value.status_code == 403
     with pytest.raises(api.HTTPException) as denied_detail:
         api.diagnostics_lookup_detail(job["id"], _request("recruiter"))
     assert denied_detail.value.status_code == 403
 
-    listing = json.loads(api.diagnostics_lookups(_request("admin")).body)
+    listing = json.loads(api.diagnostics_lookups(_request("recruiter")).body)
     assert len(listing["items"]) == 1
     item = listing["items"][0]
     assert item["source"] == "usphonebook"
-    assert item["hub_job_id"] == "hub-example"
     assert item["status"] == "succeeded"
-    assert item["response_available"] is True
     assert "private@example.test" not in json.dumps(listing)
+    assert "requested_by" not in item
+    assert "candidate_id" not in item
+    assert "result" not in item
 
     detail = json.loads(api.diagnostics_lookup_detail(job["id"], _request("admin")).body)
     assert detail["result"]["api_response"]["body"]["email"] == "private@example.test"
     older = json.loads(api.diagnostics_lookups(_request("admin"), before_id=job["id"]).body)
     assert older["items"] == []
+
+
+def test_public_lookup_error_does_not_echo_untrusted_text():
+    item = api._public_diagnostic_lookup_item({
+        "id": 7, "job_key": "job", "status": "failed", "created": 1,
+        "updated": 2, "last_error": "private@example.test reason=scraper_timeout endpoint=Staging api11",
+        "requested_by": "private@example.test", "candidate_id": 123,
+        "result": {"source": "private@example.test", "upstream_job_id": "private@example.test"},
+    })
+    assert item["error"] == "scraper_timeout (Staging api11)"
+    assert item["source"] == ""
+    assert item["hub_job_id"] == ""
+    assert "private@example.test" not in json.dumps(item)
 
 
 def test_diagnostics_list_only_experimental_jobs(monkeypatch):
@@ -61,7 +72,7 @@ def test_diagnostics_list_only_experimental_jobs(monkeypatch):
     assert listing["items"] == []
 
 
-def test_diagnostics_http_requires_admin_session(monkeypatch):
+def test_diagnostics_http_public_summary_private_detail(monkeypatch):
     monkeypatch.setattr(api.healthboard_auth, "enabled", lambda: True)
     monkeypatch.setattr(
         api.healthboard_auth, "verify_extension_token",
@@ -72,11 +83,15 @@ def test_diagnostics_http_requires_admin_session(monkeypatch):
         transport = httpx.ASGITransport(app=api.app)
         async with httpx.AsyncClient(transport=transport, base_url="https://medhunt2.test") as client:
             assert (await client.get("/diagnostics")).status_code == 200
-            assert (await client.get("/diagnostics/lookups")).status_code == 401
+            assert (await client.get("/diagnostics/lookups")).status_code == 200
             assert (await client.get(
                 "/diagnostics/lookups", headers={"X-HealthBoard-Extension-Token": "recruiter"},
-            )).status_code == 403
+            )).status_code == 200
             assert (await client.get(
                 "/diagnostics/lookups", headers={"X-HealthBoard-Extension-Token": "admin"},
             )).status_code == 200
+            assert (await client.get("/diagnostics/lookups/1")).status_code == 401
+            assert (await client.get(
+                "/diagnostics/lookups/1", headers={"X-HealthBoard-Extension-Token": "recruiter"},
+            )).status_code == 403
     asyncio.run(check())

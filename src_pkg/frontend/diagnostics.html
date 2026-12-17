@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Medhunt2 lookup diagnostics</title>
+  <title>Medhunt2 lookup logs</title>
   <style>
     :root { font-family: system-ui, sans-serif; color: #182333; background: #f3f6fa; }
     body { margin: 0; }
@@ -14,7 +14,6 @@
     a { color: #087e84; }
     .card { background: white; border: 1px solid #dce4ed; border-radius: 12px; padding: 18px; margin-top: 18px; }
     .hidden { display: none; }
-    label { display: block; margin: 10px 0; font-weight: 600; }
     input { box-sizing: border-box; width: min(100%, 340px); padding: 10px; border: 1px solid #bdcbd9; border-radius: 7px; font: inherit; }
     button { border: 1px solid #098b8f; border-radius: 7px; background: #098b8f; color: white; padding: 9px 13px; font: inherit; cursor: pointer; }
     button.secondary { background: white; color: #087e84; }
@@ -27,139 +26,82 @@
     .status { font-weight: 700; }
     .status.failed { color: #b23442; }
     .status.succeeded, .status.not_found { color: #187354; }
-    pre { overflow: auto; max-height: 65vh; padding: 15px; border-radius: 8px; background: #142131; color: #eaf2f8; white-space: pre-wrap; overflow-wrap: anywhere; }
     #message { min-height: 22px; color: #a32e3b; }
   </style>
 </head>
 <body>
   <main>
     <header>
-      <div><h1>Experimental lookup diagnostics</h1><p>Recent Medhunt2 lookup jobs. Refreshes every 5 seconds while viewing the newest page.</p></div>
+      <div><h1>Experimental lookup logs</h1><p>Recent Medhunt2 lookup jobs. The newest page refreshes every 5 seconds.</p></div>
       <a href="/">Medhunt2 home</a>
     </header>
-    <section id="login" class="card">
-      <h2>Administrator sign-in</h2>
-      <p>Use your Healthcareboard email code. Lookup responses can contain candidate contact details.</p>
-      <label for="email">Email</label><input id="email" type="email" autocomplete="email">
-      <button id="sendCode">Send code</button>
-      <div id="codeSection" class="hidden">
-        <label for="code">Six-digit code</label><input id="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6">
-        <button id="verifyCode">Verify and open logs</button>
-      </div>
-    </section>
-    <section id="logs" class="card hidden">
+    <section class="card">
       <div class="toolbar">
-        <div><strong id="account"></strong> <button id="signOut" class="secondary">Sign out</button></div>
-        <div><input id="filter" aria-label="Filter visible rows" placeholder="Filter request, Hub job, status…"> <button id="refresh">Refresh</button></div>
+        <strong>Request status and timing</strong>
+        <div><input id="filter" aria-label="Filter visible rows" placeholder="Filter request, Hub job, status"> <button id="refresh">Refresh</button></div>
       </div>
-      <p>Times are shown in your browser's timezone. Source is the website reported by the API. Open a row for its saved response.</p>
+      <p>Times use your browser's timezone. Contact details and raw API responses are excluded from this public view.</p>
       <div class="table-wrap"><table>
-        <thead><tr><th>When</th><th>Request</th><th>Candidate ID</th><th>User</th><th>Status</th><th>Source</th><th>Elapsed</th><th>Attempts</th><th>Hub job</th><th>Error</th><th></th></tr></thead>
+        <thead><tr><th>When</th><th>Request</th><th>Status</th><th>Source</th><th>Elapsed</th><th>Attempts</th><th>Hub job</th><th>Hub status</th><th>Error</th></tr></thead>
         <tbody id="rows"></tbody>
       </table></div>
       <p id="empty" class="hidden">No matching jobs on this page.</p>
       <button id="latest" class="secondary">Latest jobs</button> <button id="older" class="secondary">Older jobs</button>
     </section>
-    <section id="details" class="card hidden"><div class="toolbar"><h2>Saved lookup response</h2><button id="closeDetails" class="secondary">Close</button></div><pre id="json"></pre></section>
     <p id="message" role="alert"></p>
   </main>
   <script>
     "use strict";
-    const $ = (id) => document.getElementById(id);
-    const storageKey = "medhunt2-diagnostics-token";
-    let token = sessionStorage.getItem(storageKey) || "";
-    let challenge = "";
+    const el = (id) => document.getElementById(id);
     let pageBefore = 0;
     let nextBefore = null;
     let items = [];
-    function message(value) { $("message").textContent = value || ""; }
-    async function request(path, options = {}) {
-      const headers = new Headers(options.headers || {});
-      if (token) headers.set("X-HealthBoard-Extension-Token", token);
-      const response = await fetch(path, { ...options, headers, cache: "no-store" });
-      const payload = await response.json();
-      if (!response.ok) throw new Error(payload.detail || `HTTP ${response.status}`);
-      return payload;
-    }
-    function showLogin() {
-      $("login").classList.remove("hidden"); $("logs").classList.add("hidden");
-      $("details").classList.add("hidden");
-    }
-    function showLogs() {
-      $("login").classList.add("hidden"); $("logs").classList.remove("hidden");
-    }
+    function message(value) { el("message").textContent = value || ""; }
     function cell(row, value, className = "") {
-      const td = document.createElement("td"); td.textContent = value == null ? "" : String(value);
+      const td = document.createElement("td");
+      td.textContent = value == null ? "" : String(value);
       if (className) td.className = className;
-      row.append(td); return td;
+      row.append(td);
     }
     function renderRows() {
-      const filter = $("filter").value.trim().toLowerCase();
+      const filter = el("filter").value.trim().toLowerCase();
       const visible = items.filter((item) => !filter || [item.request_id, item.hub_job_id,
-        item.candidate_id, item.requested_by, item.status, item.source, item.error].some((value) => String(value || "").toLowerCase().includes(filter)));
-      $("rows").replaceChildren(); $("empty").classList.toggle("hidden", visible.length > 0);
+        item.status, item.source, item.error].some((value) => String(value || "").toLowerCase().includes(filter)));
+      el("rows").replaceChildren();
+      el("empty").classList.toggle("hidden", visible.length > 0);
       for (const item of visible) {
         const row = document.createElement("tr");
         cell(row, new Date(item.created * 1000).toLocaleString());
-        cell(row, item.request_id); cell(row, item.candidate_id); cell(row, item.requested_by);
-        cell(row, item.status, `status ${item.status}`); cell(row, item.source);
-        cell(row, `${item.elapsed_seconds}s`); cell(row, item.attempts);
-        cell(row, item.hub_job_id || "—"); cell(row, item.error, "error");
-        const action = document.createElement("td"); const button = document.createElement("button");
-        button.textContent = "View"; button.className = "secondary";
-        button.addEventListener("click", () => openDetails(item.id));
-        action.append(button); row.append(action); $("rows").append(row);
+        cell(row, item.request_id);
+        cell(row, item.status, "status " + item.status);
+        cell(row, item.source);
+        cell(row, item.elapsed_seconds + "s");
+        cell(row, item.attempts);
+        cell(row, item.hub_job_id);
+        cell(row, item.hub_status);
+        cell(row, item.error, "error");
+        el("rows").append(row);
       }
-      $("older").disabled = !nextBefore || items.length < 50;
-      $("latest").disabled = pageBefore === 0;
+      el("older").disabled = !nextBefore || items.length < 50;
+      el("latest").disabled = pageBefore === 0;
     }
     async function load() {
       const query = new URLSearchParams({ limit: "50" });
       if (pageBefore) query.set("before_id", String(pageBefore));
-      const data = await request(`/diagnostics/lookups?${query}`);
-      items = data.items || []; nextBefore = data.next_before_id;
-      renderRows(); message("");
+      const response = await fetch("/diagnostics/lookups?" + query, { cache: "no-store" });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.detail || "HTTP " + response.status);
+      items = data.items || [];
+      nextBefore = data.next_before_id;
+      renderRows();
+      message("");
     }
-    async function openDetails(id) {
-      try {
-        const data = await request(`/diagnostics/lookups/${id}`);
-        $("json").textContent = JSON.stringify(data, null, 2);
-        $("details").classList.remove("hidden");
-        $("details").scrollIntoView({ behavior: "smooth" });
-      } catch (error) { message(error.message); }
-    }
-    $("sendCode").addEventListener("click", async () => {
-      try {
-        const email = $("email").value.trim().toLowerCase();
-        const data = await request("/auth/request-code", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ email }) });
-        challenge = data.challenge; $("codeSection").classList.remove("hidden"); message("Code sent.");
-      } catch (error) { message(error.message); }
-    });
-    $("verifyCode").addEventListener("click", async () => {
-      try {
-        const data = await request("/auth/verify-code", { method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ email: $("email").value.trim().toLowerCase(), code: $("code").value.trim(), challenge }) });
-        token = data.extension_token; sessionStorage.setItem(storageKey, token);
-        const me = await request("/auth/me");
-        if (!["admin", "owner", "super_admin"].includes(String(me.user?.role || "").toLowerCase())) throw new Error("Healthcareboard administrator access is required.");
-        $("account").textContent = me.user?.email || "Administrator"; showLogs(); await load();
-      } catch (error) { token = ""; sessionStorage.removeItem(storageKey); showLogin(); message(error.message); }
-    });
-    $("signOut").addEventListener("click", () => { token = ""; sessionStorage.removeItem(storageKey); showLogin(); });
-    $("refresh").addEventListener("click", () => load().catch((error) => message(error.message)));
-    $("latest").addEventListener("click", () => { pageBefore = 0; load().catch((error) => message(error.message)); });
-    $("older").addEventListener("click", () => { if (nextBefore) { pageBefore = nextBefore; load().catch((error) => message(error.message)); } });
-    $("filter").addEventListener("input", renderRows);
-    $("closeDetails").addEventListener("click", () => $("details").classList.add("hidden"));
-    setInterval(() => { if (!document.hidden && token && pageBefore === 0) load().catch((error) => message(error.message)); }, 5000);
-    (async () => {
-      if (!token) return;
-      try {
-        const me = await request("/auth/me");
-        if (!["admin", "owner", "super_admin"].includes(String(me.user?.role || "").toLowerCase())) throw new Error("Healthcareboard administrator access is required.");
-        $("account").textContent = me.user?.email || "Administrator"; showLogs(); await load();
-      } catch (error) { token = ""; sessionStorage.removeItem(storageKey); message(error.message); showLogin(); }
-    })();
+    el("refresh").addEventListener("click", () => load().catch((error) => message(error.message)));
+    el("latest").addEventListener("click", () => { pageBefore = 0; load().catch((error) => message(error.message)); });
+    el("older").addEventListener("click", () => { if (nextBefore) { pageBefore = nextBefore; load().catch((error) => message(error.message)); } });
+    el("filter").addEventListener("input", renderRows);
+    setInterval(() => { if (!document.hidden && pageBefore === 0) load().catch((error) => message(error.message)); }, 5000);
+    load().catch((error) => message(error.message));
   </script>
 </body>
 </html>

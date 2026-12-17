@@ -87,7 +87,7 @@ app.add_middleware(
 
 
 _PUBLIC_LOCAL_PATHS = frozenset({
-    "/", "/app.js", "/styles.css", "/privacy", "/health", "/diagnostics", "/auth/config",
+    "/", "/app.js", "/styles.css", "/privacy", "/health", "/diagnostics", "/diagnostics/lookups", "/auth/config",
     "/auth/request-code", "/auth/verify-code",
     "/integrations/zoom/webhook",
 })
@@ -584,12 +584,43 @@ def _diagnostic_lookup_item(job: dict) -> dict:
     }
 
 
+def _public_diagnostic_lookup_item(job: dict) -> dict:
+    """Expose operational outcomes without candidate data or untrusted error text."""
+    item = _diagnostic_lookup_item(job)
+    error = item["error"]
+    reason = re.search(r"reason=([a-z0-9_]+)", error, re.IGNORECASE)
+    endpoint = re.search(r"endpoint=(Staging api\d+)", error, re.IGNORECASE)
+    http_status = re.search(r"HTTP ([45]\d{2})", error, re.IGNORECASE)
+    known_reasons = {"scraper_timeout", "scraper_remoteprotocolerror", "unverified_response",
+                     "upstream_error", "temporary_lookup_failure", "scraper_http_error"}
+    safe_reason = reason.group(1).lower() if reason and reason.group(1).lower() in known_reasons else ""
+    safe_error = (
+        safe_reason if safe_reason else
+        f"HTTP {http_status.group(1)}" if http_status else
+        "lookup_failed" if item["status"] in {"failed", "error"} else ""
+    )
+    if endpoint:
+        safe_error += f" ({endpoint.group(1)})"
+    source = item["source"].lower()
+    return {
+        "id": item["id"],
+        "request_id": item["request_id"],
+        "status": item["status"],
+        "attempts": item["attempts"],
+        "created": item["created"],
+        "elapsed_seconds": item["elapsed_seconds"],
+        "source": source if source in {"usphonebook", "searchpeoplefree", "familytreenow", "truepeoplesearch"} else "",
+        "hub_job_id": item["hub_job_id"][:8] if re.fullmatch(r"[0-9a-fA-F-]{36}", item["hub_job_id"]) else "",
+        "hub_status": item["hub_status"] if item["hub_status"] in {"queued", "running", "completed", "failed"} else "",
+        "error": safe_error,
+    }
+
+
 @app.get("/diagnostics/lookups")
 def diagnostics_lookups(request: Request, limit: int = 50, before_id: int = 0):
-    _require_diagnostics_admin(request)
     jobs = store.recent_experimental_lookup_jobs(limit=limit, before_id=before_id)
     return JSONResponse(
-        {"items": [_diagnostic_lookup_item(job) for job in jobs], "next_before_id": jobs[-1]["id"] if jobs else None},
+        {"items": [_public_diagnostic_lookup_item(job) for job in jobs], "next_before_id": jobs[-1]["id"] if jobs else None},
         headers={"Cache-Control": "no-store"},
     )
 
