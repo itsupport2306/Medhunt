@@ -51,8 +51,8 @@
         <h2>Experimental lookups</h2>
         <div><input id="filter" aria-label="Filter visible rows" placeholder="Filter request, Hub job, status"> <button id="refresh">Refresh</button></div>
       </div>
-      <p>Sign in with your Healthcareboard administrator email to view names, locations, and returned contact details.</p>
-      <div class="toolbar"><input id="adminEmail" type="email" autocomplete="email" aria-label="Healthcareboard email" placeholder="Healthcareboard email"><button id="sendCode" class="secondary">Send sign-in code</button><input id="adminCode" class="hidden" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" aria-label="Email verification code" placeholder="6-digit email code"><button id="showDetails" class="secondary hidden">Sign in and show details</button><button id="hideDetails" class="secondary hidden">Hide details / sign out</button></div>
+      <p>Enter your Healthcareboard administrator extension token to view names, locations, and returned contact details. The token stays in this tab only.</p>
+      <div class="toolbar"><input id="adminToken" type="password" autocomplete="off" aria-label="Administrator extension token" placeholder="Administrator extension token"><button id="showDetails" class="secondary">Show candidate details</button><button id="hideDetails" class="secondary hidden">Hide candidate details</button></div>
       <p>Medhunt checks count how many times the Medhunt2 worker picked up the job, usually to submit it or poll Hub status. This is separate from scraper retries. Running means Medhunt2 is processing the job; it does not mean the laptop is actively searching. Times use your browser's timezone.</p>
       <div class="table-wrap"><table>
         <thead><tr><th>When</th><th>Request</th><th class="privateColumn hidden">Candidate</th><th class="privateColumn hidden">Location</th><th>Status</th><th>Source</th><th>Elapsed</th><th title="Times Medhunt2 claimed the job to submit or poll the Hub; not scraper retry count">Medhunt checks</th><th>Hub job</th><th>Hub status</th><th>Error</th><th class="privateColumn hidden">Output contacts</th></tr></thead>
@@ -80,8 +80,6 @@
     let nextBefore = null;
     let lookupItems = [];
     let adminToken = "";
-    let authChallenge = "";
-    let authEmail = "";
     function message(value) { el("message").textContent = value || ""; }
     function cell(row, value, className = "") {
       const td = document.createElement("td");
@@ -203,42 +201,14 @@
     el("latest").addEventListener("click", () => { pageBefore = 0; load().catch((error) => message(error.message)); });
     el("older").addEventListener("click", () => { if (nextBefore) { pageBefore = nextBefore; load().catch((error) => message(error.message)); } });
     el("filter").addEventListener("input", renderRows);
-    el("sendCode").addEventListener("click", async () => {
-      const email = el("adminEmail").value.trim().toLowerCase();
-      if (!email) { message("Enter your Healthcareboard email."); return; }
-      try {
-        const response = await fetch("/auth/request-code", {
-          method: "POST", cache: "no-store", headers: {"Content-Type": "application/json"},
-          body: JSON.stringify({email}),
-        });
-        const data = await response.json();
-        if (!response.ok) throw new Error(data.detail || "Could not send sign-in code.");
-        authEmail = email;
-        authChallenge = data.challenge || "";
-        el("adminEmail").classList.add("hidden");
-        el("sendCode").classList.add("hidden");
-        el("adminCode").classList.remove("hidden");
-        el("showDetails").classList.remove("hidden");
-        message("Check your email for the sign-in code.");
-      } catch (error) { message(error.message); }
-    });
     el("showDetails").addEventListener("click", async () => {
+      const token = el("adminToken").value.trim();
+      if (!token) { message("Enter your Healthcareboard administrator extension token."); return; }
       try {
-        const response = await fetch("/auth/verify-code", {
-          method: "POST", cache: "no-store", headers: {"Content-Type": "application/json"},
-          body: JSON.stringify({email: authEmail, code: el("adminCode").value.trim(), challenge: authChallenge}),
-        });
-        const verified = await response.json();
-        if (!response.ok) throw new Error(verified.detail || "Sign-in failed.");
-        const token = String(verified.extension_token || "");
-        if (!token) throw new Error("Sign-in did not return a session.");
         await getJson("/diagnostics/private-lookups?limit=1", token);
         adminToken = token;
-        authChallenge = "";
-        el("adminCode").value = "";
-        el("adminEmail").classList.add("hidden");
-        el("adminCode").classList.add("hidden");
-        el("sendCode").classList.add("hidden");
+        el("adminToken").value = "";
+        el("adminToken").classList.add("hidden");
         el("showDetails").classList.add("hidden");
         el("hideDetails").classList.remove("hidden");
         document.querySelectorAll(".privateColumn").forEach((node) => node.classList.remove("hidden"));
@@ -247,14 +217,9 @@
     });
     el("hideDetails").addEventListener("click", () => {
       adminToken = "";
-      authEmail = "";
-      authChallenge = "";
-      el("adminEmail").value = "";
-      el("adminCode").value = "";
-      el("adminEmail").classList.remove("hidden");
-      el("adminCode").classList.add("hidden");
-      el("sendCode").classList.remove("hidden");
-      el("showDetails").classList.add("hidden");
+      el("adminToken").value = "";
+      el("adminToken").classList.remove("hidden");
+      el("showDetails").classList.remove("hidden");
       el("hideDetails").classList.add("hidden");
       document.querySelectorAll(".privateColumn").forEach((node) => node.classList.add("hidden"));
       pageBefore = 0;
