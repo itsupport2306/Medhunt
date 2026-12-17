@@ -5,72 +5,113 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Medhunt2 lookup logs</title>
   <style>
-    :root { font-family: system-ui, sans-serif; color: #182333; background: #f3f6fa; }
+    :root { font-family: system-ui, sans-serif; color: #182b3a; background: #f4f7f8; color-scheme: light; }
+    * { box-sizing: border-box; }
     body { margin: 0; }
-    main { max-width: 1400px; margin: auto; padding: 24px; }
-    header, .toolbar { display: flex; gap: 12px; align-items: center; justify-content: space-between; flex-wrap: wrap; }
-    h1 { margin: 0 0 4px; font-size: 1.5rem; }
-    p { margin: 4px 0 16px; color: #526175; }
-    a { color: #087e84; }
-    .card { background: white; border: 1px solid #dce4ed; border-radius: 12px; padding: 18px; margin-top: 18px; }
-    .hidden { display: none; }
-    input { box-sizing: border-box; width: min(100%, 340px); padding: 10px; border: 1px solid #bdcbd9; border-radius: 7px; font: inherit; }
-    button { border: 1px solid #098b8f; border-radius: 7px; background: #098b8f; color: white; padding: 9px 13px; font: inherit; cursor: pointer; }
-    button.secondary { background: white; color: #087e84; }
-    button:disabled { opacity: .55; cursor: default; }
+    main { max-width: 1440px; margin: auto; padding: 24px clamp(16px, 3vw, 40px) 48px; }
+    header, .toolbar, .section-heading, .pagination { display: flex; gap: 14px; align-items: center; justify-content: space-between; flex-wrap: wrap; }
+    header { padding: 8px 0 18px; }
+    h1 { margin: 0 0 4px; font-size: clamp(1.65rem, 3vw, 2.2rem); letter-spacing: -.035em; }
+    h2 { margin: 0; font-size: 1.16rem; }
+    p { margin: 8px 0 14px; color: #546b79; line-height: 1.5; }
+    a { color: #087a81; }
+    a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-visible { outline: 3px solid #79c9ca; outline-offset: 2px; }
+    .eyebrow { color: #087a81; font-size: .76rem; font-weight: 800; letter-spacing: .12em; text-transform: uppercase; }
+    .muted { color: #607583; }
+    .small { font-size: .82rem; }
+    .card, .metric { background: #fff; border: 1px solid #dce6e9; border-radius: 16px; box-shadow: 0 3px 16px rgba(23, 64, 75, .035); }
+    .card { padding: clamp(16px, 2vw, 24px); margin-top: 20px; scroll-margin-top: 20px; }
+    .hidden { display: none !important; }
+    input, select { min-height: 42px; border: 1px solid #b9cbd0; border-radius: 9px; padding: 8px 12px; background: white; color: #182b3a; font: inherit; }
+    input { width: min(100%, 330px); }
+    button { min-height: 42px; border: 1px solid #087f82; border-radius: 9px; background: #087f82; color: white; padding: 8px 15px; font: inherit; font-weight: 650; cursor: pointer; }
+    button:hover { background: #086e71; }
+    button.secondary { background: white; color: #08767a; }
+    button.secondary:hover { background: #eaf5f5; }
+    button:disabled { opacity: .5; cursor: default; }
+    .nav { display: flex; gap: 8px; overflow-x: auto; padding: 2px 0 10px; }
+    .nav a { white-space: nowrap; text-decoration: none; font-weight: 650; border: 1px solid #d4e2e5; background: white; border-radius: 999px; padding: 8px 14px; }
+    .nav a:hover { background: #eaf5f5; }
+    .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; margin-top: 12px; }
+    .metric { padding: 15px 17px; }
+    .metric strong { display: block; font-size: 1.75rem; margin-top: 4px; font-variant-numeric: tabular-nums; }
+    .metric span { color: #536b79; font-size: .82rem; }
+    .metric.active { border-color: #aad8d6; background: #f3fbfa; }
+    .controls { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
     .table-wrap { overflow-x: auto; }
     table { border-collapse: collapse; width: 100%; font-size: .89rem; }
-    th, td { border-bottom: 1px solid #e4eaf0; padding: 9px; text-align: left; white-space: nowrap; }
-    th { color: #506176; }
-    td.error { max-width: 320px; overflow: hidden; text-overflow: ellipsis; }
+    th, td { border-bottom: 1px solid #e7edef; padding: 13px 10px; text-align: left; vertical-align: top; }
+    th { color: #526b79; font-size: .75rem; text-transform: uppercase; letter-spacing: .04em; white-space: nowrap; }
+    tbody tr:hover { background: #f9fbfb; }
+    td.error { min-width: 220px; max-width: 360px; white-space: normal; overflow-wrap: anywhere; }
     td.payload { min-width: 180px; max-width: 360px; white-space: normal; overflow-wrap: anywhere; font-family: ui-monospace, monospace; font-size: .82rem; }
-    .status { font-weight: 700; }
-    .status.failed { color: #b23442; }
-    .status.succeeded, .status.not_found { color: #187354; }
-    #message { min-height: 22px; color: #a32e3b; }
-    .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(165px, 1fr)); gap: 12px; margin-top: 18px; }
-    .metric { background: white; border: 1px solid #dce4ed; border-radius: 12px; padding: 16px; }
-    .metric strong { display: block; font-size: 1.8rem; margin-top: 5px; }
-    .metric span { color: #526175; font-size: .9rem; }
-    h2 { margin: 0 0 8px; font-size: 1.2rem; }
+    .candidate { font-weight: 700; }
+    .contact-list { display: flex; flex-direction: column; gap: 3px; min-width: 190px; max-width: 340px; overflow-wrap: anywhere; }
+    .contact-list span { display: block; }
+    .status { font-weight: 750; color: #47606e; }
+    .status.failed { color: #ad3344; }
+    .status.succeeded, .status.completed { color: #176a47; }
+    .status.not_found { color: #855c09; }
+    .status.running { color: #275c91; }
+    .error-text { color: #ad3344; white-space: normal; overflow-wrap: anywhere; font-weight: 400; max-width: 260px; }
+    .technical { min-width: 220px; }
+    .technical summary { cursor: pointer; color: #087a81; font-weight: 650; }
+    .technical dl { display: grid; grid-template-columns: 90px minmax(0, 1fr); gap: 7px 10px; margin: 12px 0 0; font-size: .8rem; }
+    .technical dt { color: #607583; }
+    .technical dd { margin: 0; overflow-wrap: anywhere; }
+    .technical .error-text { color: #ad3344; }
+    .pagination { margin-top: 16px; justify-content: flex-end; }
+    #message { color: #a32e3b; background: #fff0f1; border: 1px solid #f4c9cf; border-radius: 9px; padding: 10px 12px; }
+    #message:empty { display: none; }
+    @media (max-width: 760px) {
+      main { padding: 16px 12px 36px; }
+      .controls, .controls input { width: 100%; }
+      .controls select { flex: 1; }
+      #rows-table thead { display: none; }
+      #rows-table, #rows-table tbody, #rows-table tr, #rows-table td { display: block; width: 100%; }
+      #rows-table tr { border: 1px solid #e1eaec; border-radius: 12px; margin: 12px 0; padding: 8px 12px; }
+      #rows-table td { border: 0; padding: 5px 2px; }
+      #rows-table td[data-label]::before { content: attr(data-label) ': '; color: #607583; font-size: .8rem; }
+      .contact-list { max-width: none; }
+    }
   </style>
 </head>
 <body>
   <main>
     <header>
-      <div><h1>Medhunt2 activity</h1><p>Lookup, CEIPAL, Nexus, and Hub API activity. Refreshes every 10 seconds.</p></div>
+      <div><div class="eyebrow">Operations dashboard</div><h1>Medhunt2 activity</h1><p>Lookup results and delivery activity. Updates every 10 seconds while this tab is open.</p></div>
       <a href="/">Medhunt2 home</a>
     </header>
+    <nav class="nav" aria-label="Dashboard sections"><a href="#lookups">Lookups</a><a href="#ceipal">CEIPAL</a><a href="#nexus">Nexus</a><a href="#hub">Hub calls</a><a href="#analytics-section">Analytics</a></nav>
+    <p id="message" role="alert"></p>
     <div class="cards" id="running"></div>
-    <section class="card"><h2>Recent activity analytics</h2>
-      <p>Each row summarizes up to 50 saved records, with active work shown first. Elapsed time includes queue wait for lookups and deliveries; Hub API call time is measured separately.</p>
-      <div class="table-wrap"><table><thead><tr><th>Activity</th><th>Sample</th><th>Finished</th><th>Successful</th><th>Failed</th><th>Average</th><th>95th percentile</th></tr></thead><tbody id="analytics"></tbody></table></div>
-    </section>
-    <section class="card">
+    <section class="card" id="lookups">
       <div class="toolbar">
-        <h2>Experimental lookups</h2>
-        <div><input id="filter" aria-label="Filter visible rows" placeholder="Filter request, Hub job, status"> <button id="refresh">Refresh</button></div>
+        <div><div class="eyebrow">Candidate search</div><h2>Experimental lookups</h2></div>
+        <div class="controls"><input id="filter" type="search" aria-label="Search visible lookups" placeholder="Search name, location, request…"><select id="status-filter" aria-label="Filter by status"><option value="">All statuses</option><option value="succeeded">Contact ready</option><option value="not_found">No contact</option><option value="failed">Failed</option><option value="running">Running</option></select><button id="refresh">Refresh</button></div>
       </div>
-      <p>Saved candidate names, locations, and returned contacts appear below. Times use your browser's timezone.</p>
-      <p>Medhunt checks count how many times the Medhunt2 worker picked up the job, usually to submit it or poll Hub status. This is separate from scraper retries. Running means Medhunt2 is processing the job; it does not mean the laptop is actively searching. Times use your browser's timezone.</p>
-      <div class="table-wrap"><table>
-        <thead><tr><th>When</th><th>Request</th><th>Candidate</th><th>Location</th><th>Output contacts</th><th>Status</th><th>Source</th><th>Elapsed</th><th title="Times Medhunt2 claimed the job to submit or poll the Hub; not scraper retry count">Medhunt checks</th><th>Hub job</th><th>Hub status</th><th>Error</th></tr></thead>
+      <p>Search and status filters apply to this page of 50 jobs. Open “Technical details” for request IDs, Hub status, checks, and errors. Times use your browser's timezone.</p>
+      <div class="table-wrap"><table id="rows-table">
+        <thead><tr><th>Candidate</th><th>Result</th><th>Saved contacts</th><th>Source</th><th>Elapsed</th><th>When</th><th>Details</th></tr></thead>
         <tbody id="rows"></tbody>
       </table></div>
-      <p id="empty" class="hidden">No matching jobs on this page.</p>
-      <button id="latest" class="secondary">Latest jobs</button> <button id="older" class="secondary">Older jobs</button>
+      <p id="empty" class="hidden" role="status">No matching jobs on this page. Try another filter or open older jobs.</p>
+      <div class="pagination"><span id="page-label" class="small muted"></span><button id="latest" class="secondary">Latest jobs</button><button id="older" class="secondary">Older jobs</button></div>
     </section>
-    <section class="card"><h2>CEIPAL deliveries</h2><p>The error column includes a safe category from the saved CEIPAL outcome. An invalid state ID points to the CEIPAL payload or Halo mapping.</p>
+    <section class="card" id="ceipal"><h2>CEIPAL deliveries</h2><p>The error column includes a safe category from the saved CEIPAL outcome. An invalid state ID points to the CEIPAL payload or Halo mapping.</p>
       <div class="table-wrap"><table><thead><tr><th>When</th><th>Delivery</th><th>Candidate ID</th><th>Status</th><th>Elapsed</th><th>Error</th><th>Input</th><th>Output</th></tr></thead><tbody id="ceipalRows"></tbody></table></div>
     </section>
-    <section class="card"><h2>Nexus deliveries</h2>
+    <section class="card" id="nexus"><h2>Nexus deliveries</h2>
       <div class="table-wrap"><table><thead><tr><th>When</th><th>Delivery</th><th>Candidate ID</th><th>Status</th><th>Operation</th><th>Attempts</th><th>Elapsed</th><th>Error</th><th>Input</th><th>Output</th></tr></thead><tbody id="nexusRows"></tbody></table></div>
     </section>
-    <section class="card"><h2>Medhunt2 to Hub API calls</h2><p>These are individual HTTP calls from Medhunt2 to the Hub. They do not measure browser time on a scraper laptop.</p>
+    <section class="card" id="hub"><h2>Medhunt2 to Hub API calls</h2><p>These are individual HTTP calls from Medhunt2 to the Hub. They do not measure browser time on a scraper laptop.</p>
       <div class="table-wrap"><table><thead><tr><th>When</th><th>Operation</th><th>Status</th><th>Call time</th><th>Input</th><th>Output</th></tr></thead><tbody id="apiRows"></tbody></table></div>
     </section>
+    <section class="card" id="analytics-section"><h2>Recent activity analytics</h2>
+      <p>Each row summarizes up to 50 saved records. Elapsed time includes queue wait for lookups and deliveries; Hub API call time is measured separately.</p>
+      <div class="table-wrap"><table><thead><tr><th>Activity</th><th>Sample</th><th>Finished</th><th>Successful</th><th>Failed</th><th>Average</th><th>95th percentile</th></tr></thead><tbody id="analytics"></tbody></table></div>
+    </section>
     <p>Lookup output shows the saved extension result, with contact suppression applied. Credentials, raw responses, and laptop browser console logs are excluded.</p>
-    <p id="message" role="alert"></p>
   </main>
   <script>
     "use strict";
@@ -78,6 +119,7 @@
     let pageBefore = 0;
     let nextBefore = null;
     let lookupItems = [];
+    let loading = false;
     function message(value) { el("message").textContent = value || ""; }
     function cell(row, value, className = "") {
       const td = document.createElement("td");
@@ -85,39 +127,68 @@
       if (className) td.className = className;
       row.append(td);
     }
+    function labeledCell(row, label, value, className = "") {
+      cell(row, value, className);
+      row.lastElementChild.dataset.label = label;
+      return row.lastElementChild;
+    }
+    function detailPair(list, label, value, className = "") {
+      const term = document.createElement("dt"); term.textContent = label;
+      const description = document.createElement("dd");
+      description.textContent = value == null || value === "" ? "—" : String(value);
+      if (className) description.className = className;
+      list.append(term, description);
+    }
     function renderRows() {
       const filter = el("filter").value.trim().toLowerCase();
-      const visible = lookupItems.filter((item) => !filter || [item.request_id, item.hub_job_id,
-        item.status, item.source, item.error, item.candidate_name, item.location]
-        .some((value) => String(value || "").toLowerCase().includes(filter)));
+      const statusFilter = el("status-filter").value;
+      const visible = lookupItems.filter((item) => (!statusFilter || item.status === statusFilter) &&
+        (!filter || [item.request_id, item.hub_job_id, item.status, item.source, item.error,
+          item.candidate_name, item.location, ...(item.output?.emails || []), ...(item.output?.phones || [])]
+          .some((value) => String(value || "").toLowerCase().includes(filter))));
+      const expanded = new Set([...el("rows").querySelectorAll("details[open]")].map((node) => node.dataset.requestId));
       el("rows").replaceChildren();
       el("empty").classList.toggle("hidden", visible.length > 0);
       for (const item of visible) {
         const row = document.createElement("tr");
-        cell(row, new Date(item.created * 1000).toLocaleString());
-        cell(row, item.request_id);
-        cell(row, item.candidate_name);
-        cell(row, item.location);
+        const candidate = labeledCell(row, "Candidate", item.candidate_name || "Name unavailable", "candidate");
+        const location = document.createElement("div"); location.className = "small muted";
+        location.textContent = item.location || "Location unavailable"; candidate.append(location);
+        const statusLabels = { succeeded: "Contact ready", not_found: "No contact", failed: "Failed", running: "Running", queued: "Queued" };
+        const resultCell = labeledCell(row, "Result", statusLabels[item.status] || item.status || "Unknown", "status " + (item.status || ""));
         const output = item.output || {};
-        const contacts = [
-          ...(output.emails || []).map((value) => "Email: " + value),
-          ...(output.phones || []).map((value) => "Phone: " + value),
-        ];
-        cell(row, ["Status: " + (output.status || ""), output.source ? "Source: " + output.source : "",
-                   ...contacts, output.error ? "Error: " + output.error : ""].filter(Boolean).join("\n"), "payload");
-        cell(row, item.status, "status " + item.status);
-        cell(row, item.source);
-        cell(row, item.elapsed_seconds + "s");
-        cell(row, item.attempts);
-        cell(row, item.hub_job_id);
-        cell(row, item.hub_status);
-        cell(row, item.error, "error");
+        if (item.status === "failed" && (item.error || output.error)) {
+          const reason = document.createElement("div"); reason.className = "small error-text";
+          reason.textContent = item.error || output.error; resultCell.append(reason);
+        }
+        const contactsCell = labeledCell(row, "Saved contacts", "");
+        const contacts = document.createElement("div"); contacts.className = "contact-list";
+        for (const value of output.emails || []) { const line = document.createElement("span"); line.textContent = value; contacts.append(line); }
+        for (const value of output.phones || []) { const line = document.createElement("span"); line.textContent = value; contacts.append(line); }
+        if (!contacts.childElementCount) { const line = document.createElement("span"); line.className = "muted"; line.textContent = item.status === "running" || item.status === "queued" ? "Awaiting result" : "No saved contacts"; contacts.append(line); }
+        contactsCell.append(contacts);
+        labeledCell(row, "Source", item.source || output.source || "—");
+        labeledCell(row, "Elapsed", seconds(item.elapsed_seconds));
+        labeledCell(row, "When", time(item.created));
+        const detailsCell = labeledCell(row, "Details", "");
+        const details = document.createElement("details"); details.className = "technical";
+        details.dataset.requestId = item.request_id || "";
+        details.open = expanded.has(details.dataset.requestId);
+        const summary = document.createElement("summary"); summary.textContent = "Technical details";
+        const list = document.createElement("dl");
+        detailPair(list, "Request", item.request_id);
+        detailPair(list, "Hub job", item.hub_job_id);
+        detailPair(list, "Hub status", item.hub_status);
+        detailPair(list, "Medhunt checks", item.attempts);
+        if (item.error || output.error) detailPair(list, "Error", item.error || output.error, "error-text");
+        details.append(summary, list); detailsCell.append(details);
         el("rows").append(row);
       }
+      el("page-label").textContent = (pageBefore ? "Older page · " : "Latest page · ") + visible.length + " of " + lookupItems.length + " shown";
       el("older").disabled = !nextBefore || lookupItems.length < 50;
       el("latest").disabled = pageBefore === 0;
     }
-    function time(value) { return new Date(value * 1000).toLocaleString(); }
+    function time(value) { return value == null ? "—" : new Date(value * 1000).toLocaleString(); }
     function seconds(value) { return value == null ? "—" : value + "s"; }
     function renderRunning(running) {
       el("running").replaceChildren();
@@ -128,6 +199,7 @@
         ["Nexus running", running.nexus], ["Nexus queued", running.nexus_queued],
       ]) {
         const box = document.createElement("div"); box.className = "metric";
+        if (label.endsWith("running") || label.endsWith("active")) box.classList.add("active");
         const title = document.createElement("span"); title.textContent = label;
         const count = document.createElement("strong"); count.textContent = String(value || 0);
         box.append(title, count); el("running").append(box);
@@ -176,22 +248,33 @@
       return data;
     }
     async function load() {
-      const overview = await getJson("/diagnostics/overview?limit=50");
-      renderRunning(overview.running || {});
-      renderAnalytics(overview.analytics || {});
-      renderDeliveries("ceipalRows", overview.ceipal, false);
-      renderDeliveries("nexusRows", overview.nexus, true);
-      renderApi(overview.hub_http_calls);
-      const details = await getJson("/diagnostics/lookup-details?limit=50&before_id=" + pageBefore);
-      lookupItems = details.items || [];
-      nextBefore = details.next_before_id;
-      renderRows();
-      message("");
+      if (loading) return;
+      loading = true;
+      el("refresh").disabled = true;
+      try {
+        const [overview, details] = await Promise.all([
+          getJson("/diagnostics/overview?limit=50"),
+          getJson("/diagnostics/lookup-details?limit=50&before_id=" + pageBefore),
+        ]);
+        renderRunning(overview.running || {});
+        renderAnalytics(overview.analytics || {});
+        renderDeliveries("ceipalRows", overview.ceipal, false);
+        renderDeliveries("nexusRows", overview.nexus, true);
+        renderApi(overview.hub_http_calls);
+        lookupItems = details.items || [];
+        nextBefore = details.next_before_id;
+        renderRows();
+        message("");
+      } finally {
+        loading = false;
+        el("refresh").disabled = false;
+      }
     }
     el("refresh").addEventListener("click", () => load().catch((error) => message(error.message)));
-    el("latest").addEventListener("click", () => { pageBefore = 0; load().catch((error) => message(error.message)); });
-    el("older").addEventListener("click", () => { if (nextBefore) { pageBefore = nextBefore; load().catch((error) => message(error.message)); } });
+    el("latest").addEventListener("click", () => { if (!loading) { pageBefore = 0; load().catch((error) => message(error.message)); } });
+    el("older").addEventListener("click", () => { if (!loading && nextBefore) { pageBefore = nextBefore; load().catch((error) => message(error.message)); } });
     el("filter").addEventListener("input", renderRows);
+    el("status-filter").addEventListener("change", renderRows);
     setInterval(() => { if (!document.hidden && pageBefore === 0) load().catch((error) => message(error.message)); }, 10000);
     load().catch((error) => message(error.message));
   </script>
