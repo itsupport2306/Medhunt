@@ -87,7 +87,7 @@ app.add_middleware(
 
 
 _PUBLIC_LOCAL_PATHS = frozenset({
-    "/", "/app.js", "/styles.css", "/privacy", "/health", "/diagnostics", "/diagnostics/lookups", "/diagnostics/overview", "/auth/config",
+    "/", "/app.js", "/styles.css", "/privacy", "/health", "/diagnostics", "/diagnostics/lookups", "/diagnostics/lookup-details", "/diagnostics/overview", "/auth/config",
     "/auth/request-code", "/auth/verify-code",
     "/integrations/zoom/webhook",
 })
@@ -541,7 +541,7 @@ def home():
 def diagnostics_page():
     return FileResponse(
         str(_FRONTEND_DIR / "diagnostics.html"), media_type="text/html",
-        headers={"Cache-Control": "no-store"},
+        headers={"Cache-Control": "no-store", "X-Robots-Tag": "noindex, nofollow"},
     )
 
 
@@ -625,10 +625,9 @@ def diagnostics_lookups(request: Request, limit: int = 50, before_id: int = 0):
     )
 
 
-@app.get("/diagnostics/private-lookups")
-def diagnostics_private_lookups(request: Request, limit: int = 50, before_id: int = 0):
-    """Show candidate identity and saved lookup output to administrators only."""
-    _require_diagnostics_admin(request)
+@app.get("/diagnostics/lookup-details")
+def diagnostics_lookup_details(limit: int = 50, before_id: int = 0):
+    """Show saved candidate identity and lookup output in temporary diagnostics."""
     jobs = store.recent_experimental_lookup_jobs(limit=limit, before_id=before_id)
     candidates = {
         int(candidate["id"]): candidate
@@ -658,7 +657,7 @@ def diagnostics_private_lookups(request: Request, limit: int = 50, before_id: in
         items.append(item)
     return JSONResponse(
         {"items": items, "next_before_id": jobs[-1]["id"] if jobs else None},
-        headers={"Cache-Control": "no-store"},
+        headers={"Cache-Control": "no-store", "X-Robots-Tag": "noindex, nofollow"},
     )
 
 
