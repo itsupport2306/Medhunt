@@ -370,8 +370,25 @@ def _call(method: str, path: str, payload: dict | None = None, *, jobs: bool = F
     # 502/503/504 early while the live-browser worker is being recycled; one
     # retry inside the remaining budget fixes that transient case without
     # allowing a single candidate to outlive the extension's request timeout.
-    activity_id = store.begin_api_request(_PROVIDER, f"{method.upper()} {path}")
+    if "/jobs/" in path:
+        purpose = "poll_hub_job"
+    elif "/jobs" in path:
+        purpose = "create_hub_job"
+    elif "/find" in path:
+        purpose = "find_contact"
+    else:
+        purpose = "hub_api_call"
+    activity_id = store.begin_api_request(
+        _PROVIDER, f"{method.upper()} {path}",
+        input_summary={
+            "method": method.upper(), "purpose": purpose,
+            "fields_present": sorted(set(payload or {}) & {
+                "name", "location", "city", "state", "npi", "candidate_id",
+            }),
+        },
+    )
     outcome = "failed"
+    output_summary: dict = {}
     deadline = time.monotonic() + config.QUICK_SOURCER_TIMEOUT
     response = None
     try:
@@ -402,10 +419,25 @@ def _call(method: str, path: str, payload: dict | None = None, *, jobs: bool = F
             raise httpx.TransportError("Quick Sourcer returned no response.")
         response.raise_for_status()
         body = response.json()
+        output_summary["http_status"] = response.status_code
+        if isinstance(body, dict):
+            if isinstance(body.get("found"), bool):
+                output_summary["found"] = body["found"]
+            if str(body.get("status") or "") in {"queued", "running", "completed", "failed", "found", "not_found"}:
+                output_summary["status"] = body["status"]
+            if str(body.get("source") or "").lower() in {
+                "usphonebook", "searchpeoplefree", "familytreenow", "truepeoplesearch",
+            }:
+                output_summary["source"] = body["source"].lower()
         outcome = "completed"
         return body if isinstance(body, dict) else {}
+    except Exception as exc:
+        if response is not None:
+            output_summary["http_status"] = response.status_code
+        output_summary["error_type"] = type(exc).__name__[:60]
+        raise
     finally:
-        store.finish_api_request(activity_id, outcome)
+        store.finish_api_request(activity_id, outcome, output_summary=output_summary)
 
 
 def _failure(exc: Exception, *, dedicated_ip: bool = False) -> dict:

@@ -7,7 +7,7 @@ import httpx
 import pytest
 
 import api
-from sourcing import store
+from sourcing import config, quick_sourcer_client, store
 
 
 def _request(role):
@@ -63,6 +63,71 @@ def test_public_lookup_error_does_not_echo_untrusted_text():
     assert "private@example.test" not in json.dumps(item)
 
 
+def test_activity_snapshot_and_ceipal_error_category():
+    store.reset()
+    candidate_id = store.add_candidate("Example Person", "Austin, TX", source="indeed")
+    store.set_candidate_ats_route(candidate_id, "test-user", "ceipal", {
+        "ceipal_upload": {"error": "State id should be numerical/integer"},
+    })
+    store.enqueue_ceipal_delivery(candidate_id, 1, "test-user")
+    snapshot = store.diagnostics_activity_snapshot(limit=5)
+    assert set(snapshot) == {"ceipal", "nexus", "api_requests", "active", "measured_at"}
+    assert snapshot["active"]["hub_http_calls"] == 0
+    assert len(snapshot["ceipal"]) == 1
+    assert api._diagnostic_delivery_item(snapshot["ceipal"][0], "ceipal", snapshot["measured_at"])["error"] == "invalid_state_id"
+    item = api._diagnostic_delivery_item({
+        "id": 8, "candidate_id": 42, "status": "indeterminate",
+        "created": 100, "updated": 112, "last_error": "",
+        "eligibility": json.dumps({"ceipal_upload": {
+            "error": "private@example.test: State id should be numerical/integer"
+        }}),
+    }, "ceipal", 120)
+    assert item["error"] == "invalid_state_id"
+    assert item["elapsed_seconds"] == 12
+    assert "private@example.test" not in json.dumps(item)
+
+
+def test_overview_shows_measured_activity_without_raw_details(monkeypatch):
+    monkeypatch.setattr(api.healthboard_auth, "enabled", lambda: True)
+    store.reset()
+    candidate_id = store.add_candidate("Example Person", "Austin, TX", source="indeed")
+    store.enqueue_contact_lookup_jobs(
+        "diagnostics-run", [candidate_id], "private@example.test",
+        job_source="experimental_extension",
+    )
+    activity_id = store.begin_api_request("quick_sourcer", "GET /api/quick-sourcer/external/jobs/test")
+    overview = json.loads(api.diagnostics_overview().body)
+    assert overview["running"]["lookup_queued"] == 1
+    assert overview["running"]["hub_http_calls"] == 1
+    assert overview["analytics"]["lookups"]["sample_size"] == 1
+    assert overview["hub_http_calls"][0]["operation"] == "Poll Hub job"
+    assert "private@example.test" not in json.dumps(overview)
+    store.finish_api_request(activity_id)
+
+
+def test_hub_api_input_output_are_saved_without_candidate_values(monkeypatch):
+    store.reset()
+    monkeypatch.setattr(config, "QUICK_SOURCER_BASE_URL", "https://hub.test")
+    request = httpx.Request("POST", "https://hub.test/find")
+    monkeypatch.setattr(quick_sourcer_client.httpx, "request", lambda *_args, **_kwargs:
+                        httpx.Response(200, request=request, json={
+                            "found": False, "source": "usphonebook",
+                            "name": "Private Person", "email": "private@example.test",
+                        }))
+    quick_sourcer_client._call("POST", "/find", {
+        "name": "Private Person", "state": "TX", "api_key": "secret-key",
+    })
+    row = store.diagnostics_activity_snapshot(limit=1)["api_requests"][0]
+    public = api._diagnostic_api_item(row, float(row["finished"]))
+    assert public["input"] == {"method": "POST", "purpose": "Find contact",
+                               "fields_present": ["name", "state"]}
+    assert public["output"] == {"status": "completed", "http_status": 200,
+                                "found": False, "source": "usphonebook"}
+    assert "Private Person" not in json.dumps(row)
+    assert "private@example.test" not in json.dumps(row)
+    assert "secret-key" not in json.dumps(row)
+
+
 def test_diagnostics_list_only_experimental_jobs(monkeypatch):
     monkeypatch.setattr(api.healthboard_auth, "enabled", lambda: True)
     store.reset()
@@ -84,6 +149,7 @@ def test_diagnostics_http_public_summary_private_detail(monkeypatch):
         async with httpx.AsyncClient(transport=transport, base_url="https://medhunt2.test") as client:
             assert (await client.get("/diagnostics")).status_code == 200
             assert (await client.get("/diagnostics/lookups")).status_code == 200
+            assert (await client.get("/diagnostics/overview")).status_code == 200
             assert (await client.get(
                 "/diagnostics/lookups", headers={"X-HealthBoard-Extension-Token": "recruiter"},
             )).status_code == 200

@@ -87,7 +87,7 @@ app.add_middleware(
 
 
 _PUBLIC_LOCAL_PATHS = frozenset({
-    "/", "/app.js", "/styles.css", "/privacy", "/health", "/diagnostics", "/diagnostics/lookups", "/auth/config",
+    "/", "/app.js", "/styles.css", "/privacy", "/health", "/diagnostics", "/diagnostics/lookups", "/diagnostics/overview", "/auth/config",
     "/auth/request-code", "/auth/verify-code",
     "/integrations/zoom/webhook",
 })
@@ -623,6 +623,160 @@ def diagnostics_lookups(request: Request, limit: int = 50, before_id: int = 0):
         {"items": [_public_diagnostic_lookup_item(job) for job in jobs], "next_before_id": jobs[-1]["id"] if jobs else None},
         headers={"Cache-Control": "no-store"},
     )
+
+
+def _diagnostic_error_category(error: str) -> str:
+    """Map untrusted upstream text to a fixed, public troubleshooting label."""
+    value = str(error or "").casefold()
+    for needle, label in (
+        ("state id should be numerical", "invalid_state_id"),
+        ("state id should be integer", "invalid_state_id"),
+        ("applicant creation failed", "applicant_creation_failed"),
+        ("applicant search failed", "applicant_search_failed"),
+        ("email needed", "email_required"),
+        ("email is required", "email_required"),
+        ("request outcome unknown", "outcome_unknown"),
+        ("scraper_timeout", "scraper_timeout"),
+        ("remoteprotocolerror", "scraper_remoteprotocolerror"),
+    ):
+        if needle in value:
+            return label
+    match = re.search(r"\bhttp ([45]\d{2})\b", value)
+    return f"HTTP {match.group(1)}" if match else ("delivery_failed" if value else "")
+
+
+def _diagnostic_delivery_item(row: dict, destination: str, now: float) -> dict:
+    created = float(row.get("created") or 0)
+    updated = float(row.get("updated") or created)
+    status = str(row.get("status") or "")
+    active = status in {"pending", "retry", "processing", "writing"}
+    error = str(row.get("last_error") or "")
+    if destination == "ceipal":
+        try:
+            eligibility = json.loads(row.get("eligibility") or "{}")
+        except (TypeError, ValueError):
+            eligibility = {}
+        upload = eligibility.get("ceipal_upload") if isinstance(eligibility, dict) else {}
+        if isinstance(upload, dict):
+            error = error or str(upload.get("error") or "")
+    operation = str(row.get("operation") or "")
+    safe_operation = operation if re.fullmatch(r"[a-z0-9_]{1,60}", operation) else ""
+    error_category = _diagnostic_error_category(error)
+    return {
+        "id": int(row["id"]),
+        "candidate_id": int(row.get("candidate_id") or 0),
+        "destination": destination,
+        "status": status,
+        "attempts": int(row.get("attempts") or 0) if destination == "nexus" else None,
+        "operation": safe_operation,
+        "created": created,
+        "elapsed_seconds": max(0, int((now if active else updated) - created)),
+        "error": error_category,
+        "input": {"candidate_id": int(row.get("candidate_id") or 0),
+                  "resume_id": int(row.get("resume_id") or 0)},
+        "output": {"status": status, "operation": safe_operation, "error": error_category},
+    }
+
+
+def _diagnostic_api_item(row: dict, now: float) -> dict:
+    started = float(row.get("started") or 0)
+    finished = float(row.get("finished") or 0)
+    operation = str(row.get("operation") or "")
+    if "/jobs/" in operation:
+        label = "Poll Hub job"
+    elif "/jobs" in operation:
+        label = "Create Hub job"
+    elif "/find" in operation:
+        label = "Find contact"
+    else:
+        label = "Hub API call"
+    status = str(row.get("status") or "")
+    def saved_summary(key: str) -> dict:
+        try:
+            value = json.loads(row.get(key) or "{}")
+        except (TypeError, ValueError):
+            return {}
+        return value if isinstance(value, dict) else {}
+    saved_input = saved_summary("input_summary")
+    saved_output = saved_summary("output_summary")
+    fields = saved_input.get("fields_present")
+    fields = fields if isinstance(fields, list) else []
+    input_summary = {
+        "method": str(saved_input.get("method") or "") if str(saved_input.get("method") or "") in {"GET", "POST"} else "",
+        "purpose": label,
+        "fields_present": [field for field in fields if isinstance(field, str) and field in
+                           {"name", "location", "city", "state", "npi", "candidate_id"}][:6],
+    }
+    output_summary = {"status": status if status in {"active", "completed", "failed", "abandoned"} else "other"}
+    http_status = saved_output.get("http_status")
+    if type(http_status) is int and 100 <= http_status <= 599:
+        output_summary["http_status"] = http_status
+    if type(saved_output.get("found")) is bool:
+        output_summary["found"] = saved_output["found"]
+    job_status = str(saved_output.get("status") or "")
+    if job_status in {"queued", "running", "completed", "failed", "found", "not_found"}:
+        output_summary["job_status"] = job_status
+    source = str(saved_output.get("source") or "")
+    if source in {"usphonebook", "searchpeoplefree", "familytreenow", "truepeoplesearch"}:
+        output_summary["source"] = source
+    error_type = str(saved_output.get("error_type") or "")
+    if re.fullmatch(r"[A-Za-z]{1,60}", error_type):
+        output_summary["error_type"] = error_type
+    return {
+        "operation": label,
+        "status": status if status in {"active", "completed", "failed", "abandoned"} else "other",
+        "started": started,
+        "elapsed_seconds": round(max(0, (finished or now) - started), 1),
+        "input": input_summary,
+        "output": output_summary,
+    }
+
+
+def _diagnostic_sample_stats(items: list[dict], success: set[str]) -> dict:
+    completed = [item for item in items if item["status"] not in
+                 {"queued", "retry", "processing", "pending", "writing", "active"}]
+    durations = sorted(float(item["elapsed_seconds"]) for item in completed)
+    return {
+        "sample_size": len(items),
+        "completed": len(completed),
+        "succeeded": sum(item["status"] in success for item in completed),
+        "failed": sum(item["status"] in {"failed", "indeterminate", "abandoned"} for item in completed),
+        "average_seconds": round(sum(durations) / len(durations), 1) if durations else None,
+        "p95_seconds": durations[max(0, int(len(durations) * .95 + .999999) - 1)] if durations else None,
+    }
+
+
+@app.get("/diagnostics/overview")
+def diagnostics_overview(limit: int = 50):
+    snapshot = store.diagnostics_activity_snapshot(limit=limit)
+    now = float(snapshot["measured_at"])
+    lookups = [_public_diagnostic_lookup_item(job) for job in
+               store.recent_experimental_lookup_jobs(limit=limit)]
+    ceipal = [_diagnostic_delivery_item(row, "ceipal", now) for row in snapshot["ceipal"]]
+    nexus = [_diagnostic_delivery_item(row, "nexus", now) for row in snapshot["nexus"]]
+    api_calls = [_diagnostic_api_item(row, now) for row in snapshot["api_requests"]]
+    active = snapshot["active"]
+    return JSONResponse({
+        "measured_at": now,
+        "running": {
+            "lookups": sum(active["lookups"].get(status, 0) for status in
+                           ("processing", "experimental_processing")),
+            "lookup_queued": sum(active["lookups"].get(status, 0) for status in
+                                 ("queued", "retry", "experimental_queued", "experimental_retry")),
+            "ceipal": active["ceipal"].get("processing", 0) + active["ceipal"].get("writing", 0),
+            "ceipal_queued": active["ceipal"].get("pending", 0),
+            "nexus": active["nexus"].get("processing", 0) + active["nexus"].get("writing", 0),
+            "nexus_queued": active["nexus"].get("pending", 0) + active["nexus"].get("retry", 0),
+            "hub_http_calls": active["hub_http_calls"],
+        },
+        "analytics": {
+            "lookups": _diagnostic_sample_stats(lookups, {"succeeded", "not_found"}),
+            "ceipal": _diagnostic_sample_stats(ceipal, {"uploaded", "already_in_ceipal"}),
+            "nexus": _diagnostic_sample_stats(nexus, {"succeeded", "already_in_nexus"}),
+            "hub_http_calls": _diagnostic_sample_stats(api_calls, {"completed"}),
+        },
+        "lookups": lookups, "ceipal": ceipal, "nexus": nexus, "hub_http_calls": api_calls,
+    }, headers={"Cache-Control": "no-store"})
 
 
 @app.get("/diagnostics/lookups/{job_id}")

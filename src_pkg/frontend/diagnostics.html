@@ -23,24 +23,35 @@
     th, td { border-bottom: 1px solid #e4eaf0; padding: 9px; text-align: left; white-space: nowrap; }
     th { color: #506176; }
     td.error { max-width: 320px; overflow: hidden; text-overflow: ellipsis; }
+    td.payload { min-width: 180px; max-width: 360px; white-space: normal; overflow-wrap: anywhere; font-family: ui-monospace, monospace; font-size: .82rem; }
     .status { font-weight: 700; }
     .status.failed { color: #b23442; }
     .status.succeeded, .status.not_found { color: #187354; }
     #message { min-height: 22px; color: #a32e3b; }
+    .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(165px, 1fr)); gap: 12px; margin-top: 18px; }
+    .metric { background: white; border: 1px solid #dce4ed; border-radius: 12px; padding: 16px; }
+    .metric strong { display: block; font-size: 1.8rem; margin-top: 5px; }
+    .metric span { color: #526175; font-size: .9rem; }
+    h2 { margin: 0 0 8px; font-size: 1.2rem; }
   </style>
 </head>
 <body>
   <main>
     <header>
-      <div><h1>Experimental lookup logs</h1><p>Recent Medhunt2 lookup jobs. The newest page refreshes every 5 seconds.</p></div>
+      <div><h1>Medhunt2 activity</h1><p>Lookup, CEIPAL, Nexus, and Hub API activity. Refreshes every 10 seconds.</p></div>
       <a href="/">Medhunt2 home</a>
     </header>
+    <div class="cards" id="running"></div>
+    <section class="card"><h2>Recent activity analytics</h2>
+      <p>Each row summarizes up to 50 saved records, with active work shown first. Elapsed time includes queue wait for lookups and deliveries; Hub API call time is measured separately.</p>
+      <div class="table-wrap"><table><thead><tr><th>Activity</th><th>Sample</th><th>Finished</th><th>Successful</th><th>Failed</th><th>Average</th><th>95th percentile</th></tr></thead><tbody id="analytics"></tbody></table></div>
+    </section>
     <section class="card">
       <div class="toolbar">
-        <strong>Request status and timing</strong>
+        <h2>Experimental lookups</h2>
         <div><input id="filter" aria-label="Filter visible rows" placeholder="Filter request, Hub job, status"> <button id="refresh">Refresh</button></div>
       </div>
-      <p>Times use your browser's timezone. Contact details and raw API responses are excluded from this public view.</p>
+      <p>Running means Medhunt2 is processing the job; it does not mean the laptop is actively searching. Times use your browser's timezone.</p>
       <div class="table-wrap"><table>
         <thead><tr><th>When</th><th>Request</th><th>Status</th><th>Source</th><th>Elapsed</th><th>Attempts</th><th>Hub job</th><th>Hub status</th><th>Error</th></tr></thead>
         <tbody id="rows"></tbody>
@@ -48,6 +59,16 @@
       <p id="empty" class="hidden">No matching jobs on this page.</p>
       <button id="latest" class="secondary">Latest jobs</button> <button id="older" class="secondary">Older jobs</button>
     </section>
+    <section class="card"><h2>CEIPAL deliveries</h2><p>The error column includes a safe category from the saved CEIPAL outcome. An invalid state ID points to the CEIPAL payload or Halo mapping.</p>
+      <div class="table-wrap"><table><thead><tr><th>When</th><th>Delivery</th><th>Candidate ID</th><th>Status</th><th>Elapsed</th><th>Error</th><th>Input</th><th>Output</th></tr></thead><tbody id="ceipalRows"></tbody></table></div>
+    </section>
+    <section class="card"><h2>Nexus deliveries</h2>
+      <div class="table-wrap"><table><thead><tr><th>When</th><th>Delivery</th><th>Candidate ID</th><th>Status</th><th>Operation</th><th>Attempts</th><th>Elapsed</th><th>Error</th><th>Input</th><th>Output</th></tr></thead><tbody id="nexusRows"></tbody></table></div>
+    </section>
+    <section class="card"><h2>Medhunt2 to Hub API calls</h2><p>These are individual HTTP calls from Medhunt2 to the Hub. They do not measure browser time on a scraper laptop.</p>
+      <div class="table-wrap"><table><thead><tr><th>When</th><th>Operation</th><th>Status</th><th>Call time</th><th>Input</th><th>Output</th></tr></thead><tbody id="apiRows"></tbody></table></div>
+    </section>
+    <p>Contact details, credentials, raw responses, and laptop browser console logs are excluded from this public page.</p>
     <p id="message" role="alert"></p>
   </main>
   <script>
@@ -55,7 +76,7 @@
     const el = (id) => document.getElementById(id);
     let pageBefore = 0;
     let nextBefore = null;
-    let items = [];
+    let lookupItems = [];
     function message(value) { el("message").textContent = value || ""; }
     function cell(row, value, className = "") {
       const td = document.createElement("td");
@@ -65,7 +86,7 @@
     }
     function renderRows() {
       const filter = el("filter").value.trim().toLowerCase();
-      const visible = items.filter((item) => !filter || [item.request_id, item.hub_job_id,
+      const visible = lookupItems.filter((item) => !filter || [item.request_id, item.hub_job_id,
         item.status, item.source, item.error].some((value) => String(value || "").toLowerCase().includes(filter)));
       el("rows").replaceChildren();
       el("empty").classList.toggle("hidden", visible.length > 0);
@@ -82,17 +103,82 @@
         cell(row, item.error, "error");
         el("rows").append(row);
       }
-      el("older").disabled = !nextBefore || items.length < 50;
+      el("older").disabled = !nextBefore || lookupItems.length < 50;
       el("latest").disabled = pageBefore === 0;
     }
-    async function load() {
-      const query = new URLSearchParams({ limit: "50" });
-      if (pageBefore) query.set("before_id", String(pageBefore));
-      const response = await fetch("/diagnostics/lookups?" + query, { cache: "no-store" });
+    function time(value) { return new Date(value * 1000).toLocaleString(); }
+    function seconds(value) { return value == null ? "—" : value + "s"; }
+    function renderRunning(running) {
+      el("running").replaceChildren();
+      for (const [label, value] of [
+        ["Lookups running", running.lookups], ["Lookups queued", running.lookup_queued],
+        ["Hub HTTP calls active", running.hub_http_calls],
+        ["CEIPAL running", running.ceipal], ["CEIPAL queued", running.ceipal_queued],
+        ["Nexus running", running.nexus], ["Nexus queued", running.nexus_queued],
+      ]) {
+        const box = document.createElement("div"); box.className = "metric";
+        const title = document.createElement("span"); title.textContent = label;
+        const count = document.createElement("strong"); count.textContent = String(value || 0);
+        box.append(title, count); el("running").append(box);
+      }
+    }
+    function renderAnalytics(analytics) {
+      el("analytics").replaceChildren();
+      for (const [key, label] of [["lookups", "Experimental lookups"], ["ceipal", "CEIPAL deliveries"],
+                                  ["nexus", "Nexus deliveries"], ["hub_http_calls", "Hub HTTP calls"]]) {
+        const item = analytics[key] || {};
+        const row = document.createElement("tr");
+        for (const value of [label, item.sample_size, item.completed, item.succeeded,
+                             item.failed, seconds(item.average_seconds), seconds(item.p95_seconds)]) cell(row, value);
+        el("analytics").append(row);
+      }
+    }
+    function renderDeliveries(id, deliveries, nexus) {
+      el(id).replaceChildren();
+      for (const item of deliveries || []) {
+        const row = document.createElement("tr");
+        cell(row, time(item.created)); cell(row, item.id); cell(row, item.candidate_id);
+        cell(row, item.status, "status " + item.status);
+        if (nexus) { cell(row, item.operation); cell(row, item.attempts); }
+        cell(row, seconds(item.elapsed_seconds)); cell(row, item.error, "error");
+        cell(row, JSON.stringify(item.input || {}), "payload");
+        cell(row, JSON.stringify(item.output || {}), "payload");
+        el(id).append(row);
+      }
+    }
+    function renderApi(calls) {
+      el("apiRows").replaceChildren();
+      for (const item of calls || []) {
+        const row = document.createElement("tr");
+        cell(row, time(item.started)); cell(row, item.operation);
+        cell(row, item.status, "status " + item.status);
+        cell(row, seconds(item.elapsed_seconds));
+        cell(row, JSON.stringify(item.input || {}), "payload");
+        cell(row, JSON.stringify(item.output || {}), "payload");
+        el("apiRows").append(row);
+      }
+    }
+    async function getJson(path) {
+      const response = await fetch(path, { cache: "no-store" });
       const data = await response.json();
       if (!response.ok) throw new Error(data.detail || "HTTP " + response.status);
-      items = data.items || [];
-      nextBefore = data.next_before_id;
+      return data;
+    }
+    async function load() {
+      const overview = await getJson("/diagnostics/overview?limit=50");
+      renderRunning(overview.running || {});
+      renderAnalytics(overview.analytics || {});
+      renderDeliveries("ceipalRows", overview.ceipal, false);
+      renderDeliveries("nexusRows", overview.nexus, true);
+      renderApi(overview.hub_http_calls);
+      if (pageBefore) {
+        const older = await getJson("/diagnostics/lookups?limit=50&before_id=" + pageBefore);
+        lookupItems = older.items || [];
+        nextBefore = older.next_before_id;
+      } else {
+        lookupItems = overview.lookups || [];
+        nextBefore = lookupItems.length ? lookupItems[lookupItems.length - 1].id : null;
+      }
       renderRows();
       message("");
     }
@@ -100,7 +186,7 @@
     el("latest").addEventListener("click", () => { pageBefore = 0; load().catch((error) => message(error.message)); });
     el("older").addEventListener("click", () => { if (nextBefore) { pageBefore = nextBefore; load().catch((error) => message(error.message)); } });
     el("filter").addEventListener("input", renderRows);
-    setInterval(() => { if (!document.hidden && pageBefore === 0) load().catch((error) => message(error.message)); }, 5000);
+    setInterval(() => { if (!document.hidden && pageBefore === 0) load().catch((error) => message(error.message)); }, 10000);
     load().catch((error) => message(error.message));
   </script>
 </body>

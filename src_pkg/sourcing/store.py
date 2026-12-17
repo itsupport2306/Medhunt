@@ -128,6 +128,7 @@ CREATE TABLE IF NOT EXISTS lookup_run_items(
 CREATE TABLE IF NOT EXISTS api_request_activity(
   request_id TEXT PRIMARY KEY, provider TEXT NOT NULL,
   operation TEXT DEFAULT '', status TEXT DEFAULT 'active',
+  input_summary TEXT DEFAULT '{}', output_summary TEXT DEFAULT '{}',
   started REAL NOT NULL, finished REAL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS contact_lookup_queue(
   id INTEGER PRIMARY KEY AUTOINCREMENT, job_key TEXT UNIQUE NOT NULL,
@@ -370,6 +371,7 @@ _POSTGRES_SCHEMA = (
     """CREATE TABLE IF NOT EXISTS api_request_activity(
          request_id TEXT PRIMARY KEY, provider TEXT NOT NULL,
          operation TEXT DEFAULT '', status TEXT DEFAULT 'active',
+         input_summary TEXT DEFAULT '{}', output_summary TEXT DEFAULT '{}',
          started DOUBLE PRECISION NOT NULL,
          finished DOUBLE PRECISION DEFAULT 0
        )""",
@@ -428,6 +430,8 @@ _POSTGRES_SCHEMA = (
     "ALTER TABLE contact_lookup_queue ADD COLUMN IF NOT EXISTS job_source TEXT DEFAULT 'extension'",
     "ALTER TABLE contact_lookup_queue ADD COLUMN IF NOT EXISTS priority INTEGER DEFAULT 100",
     "ALTER TABLE contact_lookup_queue ADD COLUMN IF NOT EXISTS external_ref TEXT DEFAULT ''",
+    "ALTER TABLE api_request_activity ADD COLUMN IF NOT EXISTS input_summary TEXT DEFAULT '{}'",
+    "ALTER TABLE api_request_activity ADD COLUMN IF NOT EXISTS output_summary TEXT DEFAULT '{}'",
     "ALTER TABLE candidates ADD COLUMN IF NOT EXISTS source TEXT DEFAULT ''",
     "ALTER TABLE candidates ADD COLUMN IF NOT EXISTS hometown TEXT DEFAULT ''",
     "ALTER TABLE candidates ADD COLUMN IF NOT EXISTS source_url TEXT DEFAULT ''",
@@ -791,6 +795,12 @@ def _conn():
         ):
             if name not in queue_columns:
                 raw.execute(f"ALTER TABLE contact_lookup_queue ADD COLUMN {name} {definition}")
+        activity_columns = {
+            row["name"] for row in raw.execute("PRAGMA table_info(api_request_activity)")
+        }
+        for name in ("input_summary", "output_summary"):
+            if name not in activity_columns:
+                raw.execute(f"ALTER TABLE api_request_activity ADD COLUMN {name} TEXT DEFAULT '{{}}'")
         nexus_delivery_columns = {
             row["name"] for row in raw.execute("PRAGMA table_info(nexus_deliveries)")
         }
@@ -2889,15 +2899,16 @@ def nexus_delivery_summary(candidate_ids, *, waiting_resume_ids=(), waiting_clas
     }
 
 
-def begin_api_request(provider: str, operation: str = "") -> str:
+def begin_api_request(provider: str, operation: str = "", *, input_summary: dict | None = None) -> str:
     request_id = f"{time.time_ns():x}-{threading.get_ident():x}"
     now = time.time()
     with _conn() as connection:
         connection.execute(
             """INSERT INTO api_request_activity(
-                 request_id,provider,operation,status,started,finished
-               ) VALUES(?,?,?,'active',?,0)""",
-            (request_id, str(provider)[:80], str(operation)[:120], now),
+                 request_id,provider,operation,status,input_summary,started,finished
+               ) VALUES(?,?,?,'active',?,?,0)""",
+            (request_id, str(provider)[:80], str(operation)[:120],
+             json.dumps(input_summary or {}, separators=(",", ":"))[:1000], now),
         )
         connection.execute(
             "DELETE FROM api_request_activity WHERE finished>0 AND finished<?",
@@ -2906,12 +2917,13 @@ def begin_api_request(provider: str, operation: str = "") -> str:
     return request_id
 
 
-def finish_api_request(request_id: str, status: str = "completed") -> None:
+def finish_api_request(request_id: str, status: str = "completed", *, output_summary: dict | None = None) -> None:
     with _conn() as connection:
         connection.execute(
-            """UPDATE api_request_activity SET status=?,finished=?
+            """UPDATE api_request_activity SET status=?,finished=?,output_summary=?
                WHERE request_id=? AND status='active'""",
-            (str(status or "completed")[:40], time.time(), request_id),
+            (str(status or "completed")[:40], time.time(),
+             json.dumps(output_summary or {}, separators=(",", ":"))[:1000], request_id),
         )
 
 
@@ -3185,6 +3197,68 @@ def get_experimental_lookup_job(job_id: int) -> dict | None:
     except (TypeError, ValueError):
         item["result"] = {}
     return item
+
+
+def diagnostics_activity_snapshot(limit: int = 50) -> dict:
+    """Bounded operational history plus current counts from durable queues."""
+    count = max(1, min(int(limit), 100))
+    now = time.time()
+    with _conn() as connection:
+        ceipal = connection.execute(
+            """SELECT d.id,d.candidate_id,d.resume_id,d.status,d.created,d.updated,d.lease_until,
+                      d.last_error,r.eligibility
+               FROM ceipal_resume_deliveries d
+               LEFT JOIN medhunt_ats_routes r ON r.candidate_id=d.candidate_id
+                    AND r.user_id=d.user_id
+               ORDER BY CASE WHEN d.status IN ('pending','processing','writing')
+                             THEN 0 ELSE 1 END,d.id DESC LIMIT ?""", (count,),
+        ).fetchall()
+        nexus = connection.execute(
+            """SELECT id,candidate_id,resume_id,status,attempts,operation,last_error,
+                      created,updated,lease_until
+               FROM nexus_deliveries
+               ORDER BY CASE WHEN status IN ('pending','retry','processing','writing')
+                             THEN 0 ELSE 1 END,id DESC LIMIT ?""", (count,),
+        ).fetchall()
+        api_requests = connection.execute(
+            """SELECT request_id,operation,status,input_summary,output_summary,started,finished
+               FROM api_request_activity WHERE provider='quick_sourcer'
+               ORDER BY CASE WHEN status='active' AND started>?
+                             THEN 0 ELSE 1 END,started DESC LIMIT ?""",
+            (now - 600, count),
+        ).fetchall()
+        lookup_counts = connection.execute(
+            """SELECT status,COUNT(*) AS jobs FROM contact_lookup_queue
+               WHERE job_source='experimental_extension'
+                 AND status IN ('experimental_queued','experimental_retry',
+                                'experimental_processing','queued','retry','processing')
+               GROUP BY status""",
+        ).fetchall()
+        ceipal_counts = connection.execute(
+            """SELECT status,COUNT(*) AS jobs FROM ceipal_resume_deliveries
+               WHERE status IN ('pending','processing','writing') GROUP BY status""",
+        ).fetchall()
+        nexus_counts = connection.execute(
+            """SELECT status,COUNT(*) AS jobs FROM nexus_deliveries
+               WHERE status IN ('pending','retry','processing','writing') GROUP BY status""",
+        ).fetchall()
+        api_active = connection.execute(
+            """SELECT COUNT(*) AS jobs FROM api_request_activity
+               WHERE provider='quick_sourcer' AND status='active' AND started>?""",
+            (now - 600,),
+        ).fetchone()
+    return {
+        "ceipal": [dict(row) for row in ceipal],
+        "nexus": [dict(row) for row in nexus],
+        "api_requests": [dict(row) for row in api_requests],
+        "active": {
+            "lookups": {str(row["status"]): int(row["jobs"]) for row in lookup_counts},
+            "ceipal": {str(row["status"]): int(row["jobs"]) for row in ceipal_counts},
+            "nexus": {str(row["status"]): int(row["jobs"]) for row in nexus_counts},
+            "hub_http_calls": int((api_active and api_active["jobs"]) or 0),
+        },
+        "measured_at": now,
+    }
 
 
 def claim_contact_lookup_jobs(
