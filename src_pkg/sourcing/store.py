@@ -3145,6 +3145,48 @@ def list_contact_lookup_jobs(run_id: str, candidate_ids=None, requested_by: str 
     }
 
 
+def recent_experimental_lookup_jobs(limit: int = 50, before_id: int = 0) -> list[dict]:
+    """Read bounded, newest-first experimental jobs for administrator diagnostics."""
+    count = max(1, min(int(limit), 100))
+    with _conn() as connection:
+        rows = connection.execute(
+            """SELECT id, job_key, run_id, candidate_id, requested_by, status,
+                      attempts, result, last_error, created, updated
+               FROM contact_lookup_queue
+               WHERE job_source='experimental_extension' AND (?=0 OR id<?)
+               ORDER BY id DESC LIMIT ?""",
+            (max(0, int(before_id)), max(0, int(before_id)), count),
+        ).fetchall()
+    items = []
+    for row in rows:
+        item = dict(row)
+        try:
+            item["result"] = json.loads(item.get("result") or "{}")
+        except (TypeError, ValueError):
+            item["result"] = {}
+        items.append(item)
+    return items
+
+
+def get_experimental_lookup_job(job_id: int) -> dict | None:
+    with _conn() as connection:
+        row = connection.execute(
+            """SELECT id, job_key, run_id, candidate_id, requested_by, status,
+                      attempts, result, last_error, created, updated
+               FROM contact_lookup_queue
+               WHERE id=? AND job_source='experimental_extension' LIMIT 1""",
+            (int(job_id),),
+        ).fetchone()
+    if row is None:
+        return None
+    item = dict(row)
+    try:
+        item["result"] = json.loads(item.get("result") or "{}")
+    except (TypeError, ValueError):
+        item["result"] = {}
+    return item
+
+
 def claim_contact_lookup_jobs(
     limit: int, lease_seconds: float = 210.0,
 ) -> list[dict]:

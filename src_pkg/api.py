@@ -87,7 +87,7 @@ app.add_middleware(
 
 
 _PUBLIC_LOCAL_PATHS = frozenset({
-    "/", "/app.js", "/styles.css", "/privacy", "/health", "/auth/config",
+    "/", "/app.js", "/styles.css", "/privacy", "/health", "/diagnostics", "/auth/config",
     "/auth/request-code", "/auth/verify-code",
     "/integrations/zoom/webhook",
 })
@@ -535,6 +535,75 @@ def home():
     if _FRONTEND.exists():
         return FileResponse(str(_FRONTEND))
     return HTMLResponse("<h1>Medhunt Sourcing Assistant API</h1>")
+
+
+@app.get("/diagnostics", include_in_schema=False)
+def diagnostics_page():
+    return FileResponse(
+        str(_FRONTEND_DIR / "diagnostics.html"), media_type="text/html",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+def _require_diagnostics_admin(request: Request) -> None:
+    actor = _request_user(request)
+    if healthboard_auth.enabled() and str(actor.get("role") or "").casefold() not in {
+        "admin", "owner", "super_admin",
+    }:
+        raise HTTPException(403, "Healthcareboard administrator access is required.")
+
+
+def _diagnostic_lookup_item(job: dict) -> dict:
+    result = job.get("result") or {}
+    response = result.get("api_response") or {}
+    body = response.get("body") if isinstance(response, dict) else {}
+    if not isinstance(body, dict):
+        body = {}
+    created = float(job.get("created") or 0)
+    updated = float(job.get("updated") or created)
+    status = str(job.get("status") or "")
+    active = status in {"queued", "retry", "processing", "experimental_queued",
+                        "experimental_retry", "experimental_processing"}
+    return {
+        "id": int(job["id"]),
+        "request_id": "LQ-" + hashlib.sha256(str(job.get("job_key") or job["id"]).encode()).hexdigest()[:12].upper(),
+        "run_id": str(job.get("run_id") or ""),
+        "candidate_id": int(job.get("candidate_id") or 0),
+        "requested_by": str(job.get("requested_by") or ""),
+        "status": status.removeprefix("experimental_"),
+        "attempts": int(job.get("attempts") or 0),
+        "created": created,
+        "updated": updated,
+        "elapsed_seconds": max(0, int((time.time() if active else updated) - created)),
+        "source": str(body.get("source") or result.get("source") or ""),
+        "hub_job_id": str(result.get("upstream_job_id") or ""),
+        "hub_status": str(result.get("upstream_status") or ""),
+        "hub_attempts": result.get("hub_attempts"),
+        "error": str(result.get("error") or job.get("last_error") or "")[:500],
+        "response_available": result.get("api_response") is not None,
+    }
+
+
+@app.get("/diagnostics/lookups")
+def diagnostics_lookups(request: Request, limit: int = 50, before_id: int = 0):
+    _require_diagnostics_admin(request)
+    jobs = store.recent_experimental_lookup_jobs(limit=limit, before_id=before_id)
+    return JSONResponse(
+        {"items": [_diagnostic_lookup_item(job) for job in jobs], "next_before_id": jobs[-1]["id"] if jobs else None},
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.get("/diagnostics/lookups/{job_id}")
+def diagnostics_lookup_detail(job_id: int, request: Request):
+    _require_diagnostics_admin(request)
+    job = store.get_experimental_lookup_job(job_id)
+    if not job:
+        raise HTTPException(404, "Experimental lookup job not found.")
+    return JSONResponse(
+        {**_diagnostic_lookup_item(job), "result": job.get("result") or {}},
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @app.get("/styles.css", include_in_schema=False)
