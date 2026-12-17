@@ -64,10 +64,12 @@ def _experimental_job(job: dict, candidate: dict) -> dict | None:
     submitted_at = saved.get("hub_submitted_at") if isinstance(saved, dict) else None
     had_upstream_id = bool(upstream_id)
     if not upstream_id:
-        if str(job.get("job_source") or "") != "experimental_extension":
-            cached = quick_sourcer_client.cached_candidate_lookup(int(job["candidate_id"]), candidate)
-            if cached:
-                return cached
+        cached = quick_sourcer_client.cached_candidate_lookup(
+            int(job["candidate_id"]), candidate,
+            experimental_only=str(job.get("job_source") or "") == "experimental_extension",
+        )
+        if cached:
+            return cached
         name = str(candidate.get("name") or "").strip()
         if not name:
             return {"status": "failed", "error": "Candidate name is missing."}

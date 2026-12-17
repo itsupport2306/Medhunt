@@ -42,6 +42,10 @@ def _request_key(name: str, location: str, dedicated_ip: bool = False) -> str:
     return f"{base}|pool:dedicated" if dedicated_ip else base
 
 
+def _experimental_key(name: str, location: str) -> str:
+    return f"{_request_key(name, location)}|hub:experimental"
+
+
 def _external_key(external_id) -> str:
     return f"id:{int(external_id)}"
 
@@ -84,24 +88,25 @@ def _cached(request_key: str) -> dict | None:
     if age > config.QUICK_SOURCER_CACHE_TTL_SECONDS:
         return None
     result = row.get("result") or {}
-    if result.get("status") != "found":
+    if result.get("status") not in {"found", "not_found"}:
         return None
     return {**result, "cached": True}
 
 
 def _remember(request_key: str, candidate_id: int, result: dict) -> None:
-    """Cache a found record; a miss or an error must stay retryable."""
-    if result.get("status") != "found":
+    """Cache found records and confirmed no-matches, never lookup failures."""
+    status = str(result.get("status") or "")
+    if status not in {"found", "not_found"}:
         return
     store.save_provider_lookup(
-        _PROVIDER, "external", int(candidate_id or 0), request_key, "found",
+        _PROVIDER, "external", int(candidate_id or 0), request_key, status,
         {**result, "cached": False},
     )
     external_id = result.get("external_id")
     if external_id and request_key != _external_key(external_id):
         store.save_provider_lookup(
             _PROVIDER, "external", int(candidate_id or 0),
-            _external_key(external_id), "found", {**result, "cached": False},
+            _external_key(external_id), status, {**result, "cached": False},
         )
 
 
@@ -449,7 +454,11 @@ def find(name: str, location: str = "", candidate_id: int = 0,
     )
     request_key = _request_key(person, location, use_dedicated)
     if not refresh:
-        hit = _cached(request_key)
+        experimental_name = person_name.normalize_person_name(person) or person
+        hit = (
+            (_cached(_experimental_key(experimental_name, location)) if not use_dedicated else None)
+            or _cached(request_key)
+        )
         if hit:
             return hit
     try:
@@ -485,14 +494,19 @@ def complete_lookup_job(candidate_id: int, candidate: dict, payload: dict) -> di
     """Apply a completed Hub job using the same normalization as /find."""
     result = normalize(payload)
     result["api_response"] = {"http_status": 200, "body": payload}
-    if result.get("status") == "found":
+    if result.get("status") in {"found", "not_found"}:
         name = person_name.normalize_person_name(candidate.get("name") or "") or str(candidate.get("name") or "")
-        _remember(_request_key(name, str(candidate.get("location") or "")), candidate_id, result)
+        _remember(_experimental_key(name, str(candidate.get("location") or "")), candidate_id, result)
     return apply_to_candidate(candidate_id, result)
 
 
-def cached_candidate_lookup(candidate_id: int, candidate: dict) -> dict | None:
-    """Use fresh trusted contacts or a found Quick Sourcer cache entry."""
+def cached_candidate_lookup(candidate_id: int, candidate: dict, *, experimental_only: bool = False) -> dict | None:
+    """Use fresh trusted contacts or a Quick Sourcer cache entry."""
+    name = person_name.normalize_person_name(candidate.get("name") or "") or str(candidate.get("name") or "")
+    location = str(candidate.get("location") or "")
+    if experimental_only:
+        cached = _cached(_experimental_key(name, location))
+        return apply_to_candidate(candidate_id, cached) if cached else None
     verification = candidate.get("verification") or {}
     if verification.get("source") != CONTACT_SOURCE:
         saved = contact_access.project_candidate(candidate)
@@ -506,8 +520,7 @@ def cached_candidate_lookup(candidate_id: int, candidate: dict) -> dict | None:
                 "addresses": list(saved.get("addresses") or []),
                 "resume_required": True, "location_match": None,
             }
-    name = person_name.normalize_person_name(candidate.get("name") or "") or str(candidate.get("name") or "")
-    cached = _cached(_request_key(name, str(candidate.get("location") or "")))
+    cached = _cached(_request_key(name, location))
     return apply_to_candidate(candidate_id, cached) if cached else None
 
 

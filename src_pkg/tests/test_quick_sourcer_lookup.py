@@ -441,7 +441,7 @@ def test_experimental_jobs_are_limited_to_named_test_users(
     })
 
 
-def test_experimental_extension_forces_staging_job_without_cached_fallback(
+def test_experimental_extension_starts_hub_job_on_cache_miss(
     quick_sourcer_enabled, monkeypatch,
 ):
     monkeypatch.setattr(config, "QUICK_SOURCER_USE_JOBS", False)
@@ -453,9 +453,10 @@ def test_experimental_extension_forces_staging_job_without_cached_fallback(
         "forced-experiment-run", [candidate_id], "tester",
         job_source="experimental_extension",
     )
+    cache_calls = []
     monkeypatch.setattr(
         quick_sourcer_client, "cached_candidate_lookup",
-        lambda *args: (_ for _ in ()).throw(AssertionError("cache must not bypass Hub")),
+        lambda *args, **kwargs: cache_calls.append(kwargs) or None,
     )
     calls = []
     monkeypatch.setattr(
@@ -470,6 +471,77 @@ def test_experimental_extension_forces_staging_job_without_cached_fallback(
     assert job["job_source"] == "experimental_extension"
     assert job["result"]["upstream_job_id"] == "hub-test-job"
     assert len(calls) == 1
+    assert cache_calls == [{"experimental_only": True}]
+
+
+@pytest.mark.parametrize("payload,expected", [
+    (FOUND_PAYLOAD, "succeeded"),
+    ({"found": False}, "not_found"),
+])
+def test_experimental_repeat_and_candidate_details_use_saved_result(
+    quick_sourcer_enabled, monkeypatch, payload, expected,
+):
+    monkeypatch.setattr(config, "QUICK_SOURCER_JOBS_BASE_URL", "https://staging.example.test/api")
+    monkeypatch.setattr(config, "QUICK_SOURCER_JOBS_API_KEY", "staging-key")
+    candidate_id = _candidate()
+    candidate = store.get_candidate(candidate_id)
+    saved = quick_sourcer_client.complete_lookup_job(candidate_id, candidate, payload)
+    assert saved["status"] == ("found" if expected == "succeeded" else "not_found")
+    monkeypatch.setattr(
+        quick_sourcer_client, "_call",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("lookup API called")),
+    )
+    store.enqueue_contact_lookup_jobs(
+        "repeat-experiment-run", [candidate_id], "tester",
+        job_source="experimental_extension",
+    )
+
+    assert contact_lookup_queue.process_once()["status"] == expected
+    row = store.list_contact_lookup_jobs(
+        "repeat-experiment-run", [candidate_id], "tester",
+    )["items"][0]
+    assert row["status"] == expected
+    assert not row["result"].get("upstream_job_id")
+    details = quick_sourcer_client.find(candidate["name"], candidate["location"])
+    assert details["status"] == saved["status"]
+    assert details["cached"] is True
+
+
+def test_failed_experimental_result_is_not_cached(quick_sourcer_enabled, monkeypatch):
+    monkeypatch.setattr(config, "QUICK_SOURCER_JOBS_BASE_URL", "https://staging.example.test/api")
+    monkeypatch.setattr(config, "QUICK_SOURCER_JOBS_API_KEY", "staging-key")
+    candidate_id = _candidate()
+    candidate = store.get_candidate(candidate_id)
+    result = quick_sourcer_client.complete_lookup_job(
+        candidate_id, candidate, {"error": "Scraper timed out"},
+    )
+    assert result["status"] == "failed"
+    assert quick_sourcer_client.cached_candidate_lookup(
+        candidate_id, store.get_candidate(candidate_id), experimental_only=True,
+    ) is None
+    calls = []
+    monkeypatch.setattr(
+        quick_sourcer_client, "submit_lookup_job",
+        lambda name, location: calls.append((name, location)) or "hub-retry-job",
+    )
+    store.enqueue_contact_lookup_jobs(
+        "failed-repeat-run", [candidate_id], "tester",
+        job_source="experimental_extension",
+    )
+    assert contact_lookup_queue.process_once()["status"] == "pending"
+    assert len(calls) == 1
+
+
+def test_regular_lookup_cache_does_not_bypass_experimental_hub(quick_sourcer_enabled, monkeypatch):
+    candidate_id = _candidate()
+    candidate = store.get_candidate(candidate_id)
+    quick_sourcer_client._remember(
+        quick_sourcer_client._request_key(candidate["name"], candidate["location"]),
+        candidate_id, quick_sourcer_client.normalize(FOUND_PAYLOAD),
+    )
+    assert quick_sourcer_client.cached_candidate_lookup(
+        candidate_id, candidate, experimental_only=True,
+    ) is None
 
 
 def test_failed_hub_payload_keeps_its_error_for_the_extension(monkeypatch):
