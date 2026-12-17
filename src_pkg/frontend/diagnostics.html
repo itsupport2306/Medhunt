@@ -46,8 +46,11 @@
     td.error { min-width: 220px; max-width: 360px; white-space: normal; overflow-wrap: anywhere; }
     td.payload { min-width: 180px; max-width: 360px; white-space: normal; overflow-wrap: anywhere; font-family: ui-monospace, monospace; font-size: .82rem; }
     .candidate { font-weight: 700; }
-    .contact-list { display: flex; flex-direction: column; gap: 3px; min-width: 190px; max-width: 340px; overflow-wrap: anywhere; }
-    .contact-list span { display: block; }
+    .contact-list { display: flex; flex-direction: column; gap: 7px; min-width: 180px; max-width: 340px; overflow-wrap: anywhere; }
+    .contact-list details { border: 1px solid #dce6e9; border-radius: 8px; padding: 6px 9px; }
+    .contact-list summary { cursor: pointer; color: #087a81; font-weight: 650; }
+    .contact-list ul { list-style: none; padding: 4px 0 0; margin: 0; }
+    .contact-list li { padding-top: 5px; overflow-wrap: anywhere; }
     .status { font-weight: 750; color: #47606e; }
     .status.failed { color: #ad3344; }
     .status.succeeded, .status.completed { color: #176a47; }
@@ -90,7 +93,7 @@
         <div><div class="eyebrow">Candidate search</div><h2>Experimental lookups</h2></div>
         <div class="controls"><input id="filter" type="search" aria-label="Search visible lookups" placeholder="Search name, location, request…"><select id="status-filter" aria-label="Filter by status"><option value="">All statuses</option><option value="succeeded">Contact ready</option><option value="not_found">No contact</option><option value="failed">Failed</option><option value="running">Running</option></select><button id="refresh">Refresh</button></div>
       </div>
-      <p>Search and status filters apply to this page of 50 jobs. Open “Technical details” for request IDs, Hub status, checks, and errors. Times use your browser's timezone.</p>
+      <p>Search and status filters apply to this page of 50 jobs. Open Emails or Phones to see saved contacts, and Technical details for request IDs and errors. A zero count means no contact of that type was saved. Times use your browser's timezone.</p>
       <div class="table-wrap"><table id="rows-table">
         <thead><tr><th>Candidate</th><th>Result</th><th>Saved contacts</th><th>Source</th><th>Elapsed</th><th>When</th><th>Details</th></tr></thead>
         <tbody id="rows"></tbody>
@@ -139,6 +142,29 @@
       if (className) description.className = className;
       list.append(term, description);
     }
+    function contactGroup(container, requestId, kind, values, expanded) {
+      const details = document.createElement("details");
+      details.dataset.requestId = requestId;
+      details.dataset.section = kind;
+      details.open = expanded.has(requestId + ":" + kind);
+      const summary = document.createElement("summary");
+      summary.textContent = kind + " (" + values.length + ")";
+      const list = document.createElement("ul");
+      if (values.length) {
+        for (const value of values) {
+          const line = document.createElement("li");
+          line.textContent = String(value);
+          list.append(line);
+        }
+      } else {
+        const line = document.createElement("li");
+        line.className = "muted";
+        line.textContent = "No saved " + kind.toLowerCase();
+        list.append(line);
+      }
+      details.append(summary, list);
+      container.append(details);
+    }
     function renderRows() {
       const filter = el("filter").value.trim().toLowerCase();
       const statusFilter = el("status-filter").value;
@@ -146,7 +172,8 @@
         (!filter || [item.request_id, item.hub_job_id, item.status, item.source, item.error,
           item.candidate_name, item.location, ...(item.output?.emails || []), ...(item.output?.phones || [])]
           .some((value) => String(value || "").toLowerCase().includes(filter))));
-      const expanded = new Set([...el("rows").querySelectorAll("details[open]")].map((node) => node.dataset.requestId));
+      const expanded = new Set([...el("rows").querySelectorAll("details[open]")]
+        .map((node) => node.dataset.requestId + ":" + node.dataset.section));
       el("rows").replaceChildren();
       el("empty").classList.toggle("hidden", visible.length > 0);
       for (const item of visible) {
@@ -163,17 +190,18 @@
         }
         const contactsCell = labeledCell(row, "Saved contacts", "");
         const contacts = document.createElement("div"); contacts.className = "contact-list";
-        for (const value of output.emails || []) { const line = document.createElement("span"); line.textContent = value; contacts.append(line); }
-        for (const value of output.phones || []) { const line = document.createElement("span"); line.textContent = value; contacts.append(line); }
-        if (!contacts.childElementCount) { const line = document.createElement("span"); line.className = "muted"; line.textContent = item.status === "running" || item.status === "queued" ? "Awaiting result" : "No saved contacts"; contacts.append(line); }
+        const requestId = item.request_id || "";
+        contactGroup(contacts, requestId, "Emails", output.emails || [], expanded);
+        contactGroup(contacts, requestId, "Phones", output.phones || [], expanded);
         contactsCell.append(contacts);
         labeledCell(row, "Source", item.source || output.source || "—");
         labeledCell(row, "Elapsed", seconds(item.elapsed_seconds));
         labeledCell(row, "When", time(item.created));
         const detailsCell = labeledCell(row, "Details", "");
         const details = document.createElement("details"); details.className = "technical";
-        details.dataset.requestId = item.request_id || "";
-        details.open = expanded.has(details.dataset.requestId);
+        details.dataset.requestId = requestId;
+        details.dataset.section = "technical";
+        details.open = expanded.has(requestId + ":technical");
         const summary = document.createElement("summary"); summary.textContent = "Technical details";
         const list = document.createElement("dl");
         detailPair(list, "Request", item.request_id);
