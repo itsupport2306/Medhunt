@@ -50,6 +50,33 @@ def test_experimental_lookup_diagnostics_hide_raw_list_and_protect_detail(monkey
     assert older["items"] == []
 
 
+def test_private_lookup_list_shows_saved_extension_result_to_admin(monkeypatch):
+    monkeypatch.setattr(api.healthboard_auth, "enabled", lambda: True)
+    store.reset()
+    candidate_id = store.add_candidate("Example Person", "Austin, TX", source="indeed")
+    store.enqueue_contact_lookup_jobs(
+        "diagnostics-run", [candidate_id], "test-user", job_source="experimental_extension",
+    )
+    job = store.claim_contact_lookup_job()
+    store.finish_contact_lookup_job(job["id"], "succeeded", {
+        "status": "found", "emails": ["private@example.test"], "phones": ["5550100"],
+        "api_response": {"body": {"source": "usphonebook", "secret": "raw-private-value"}},
+    })
+    with pytest.raises(api.HTTPException) as denied:
+        api.diagnostics_private_lookups(_request("recruiter"))
+    assert denied.value.status_code == 403
+    admin = json.loads(api.diagnostics_private_lookups(_request("admin")).body)
+    item = admin["items"][0]
+    assert item["candidate_name"] == "Example Person"
+    assert item["location"] == "Austin, TX"
+    assert item["output"]["emails"] == ["private@example.test"]
+    assert item["output"]["phones"] == ["5550100"]
+    assert "raw-private-value" not in json.dumps(admin)
+    public = json.loads(api.diagnostics_lookups(_request("admin")).body)
+    assert "Example Person" not in json.dumps(public)
+    assert "private@example.test" not in json.dumps(public)
+
+
 def test_public_lookup_error_does_not_echo_untrusted_text():
     item = api._public_diagnostic_lookup_item({
         "id": 7, "job_key": "job", "status": "failed", "created": 1,
@@ -150,6 +177,13 @@ def test_diagnostics_http_public_summary_private_detail(monkeypatch):
             assert (await client.get("/diagnostics")).status_code == 200
             assert (await client.get("/diagnostics/lookups")).status_code == 200
             assert (await client.get("/diagnostics/overview")).status_code == 200
+            assert (await client.get("/diagnostics/private-lookups")).status_code == 401
+            assert (await client.get(
+                "/diagnostics/private-lookups", headers={"X-HealthBoard-Extension-Token": "recruiter"},
+            )).status_code == 403
+            assert (await client.get(
+                "/diagnostics/private-lookups", headers={"X-HealthBoard-Extension-Token": "admin"},
+            )).status_code == 200
             assert (await client.get(
                 "/diagnostics/lookups", headers={"X-HealthBoard-Extension-Token": "recruiter"},
             )).status_code == 200

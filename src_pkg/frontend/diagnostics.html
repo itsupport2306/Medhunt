@@ -51,9 +51,11 @@
         <h2>Experimental lookups</h2>
         <div><input id="filter" aria-label="Filter visible rows" placeholder="Filter request, Hub job, status"> <button id="refresh">Refresh</button></div>
       </div>
+      <p>To view candidate names, locations, and saved lookup output, enter a Healthcareboard administrator extension token. It stays in this tab only.</p>
+      <div class="toolbar"><input id="adminToken" type="password" autocomplete="off" aria-label="Administrator extension token" placeholder="Administrator extension token"> <button id="showDetails" class="secondary">Show candidate details</button> <button id="hideDetails" class="secondary hidden">Hide candidate details</button></div>
       <p>Running means Medhunt2 is processing the job; it does not mean the laptop is actively searching. Times use your browser's timezone.</p>
       <div class="table-wrap"><table>
-        <thead><tr><th>When</th><th>Request</th><th>Status</th><th>Source</th><th>Elapsed</th><th>Attempts</th><th>Hub job</th><th>Hub status</th><th>Error</th></tr></thead>
+        <thead><tr><th>When</th><th>Request</th><th class="privateColumn hidden">Candidate</th><th class="privateColumn hidden">Location</th><th>Status</th><th>Source</th><th>Elapsed</th><th>Attempts</th><th>Hub job</th><th>Hub status</th><th>Error</th><th class="privateColumn hidden">Output</th></tr></thead>
         <tbody id="rows"></tbody>
       </table></div>
       <p id="empty" class="hidden">No matching jobs on this page.</p>
@@ -68,7 +70,7 @@
     <section class="card"><h2>Medhunt2 to Hub API calls</h2><p>These are individual HTTP calls from Medhunt2 to the Hub. They do not measure browser time on a scraper laptop.</p>
       <div class="table-wrap"><table><thead><tr><th>When</th><th>Operation</th><th>Status</th><th>Call time</th><th>Input</th><th>Output</th></tr></thead><tbody id="apiRows"></tbody></table></div>
     </section>
-    <p>Contact details, credentials, raw responses, and laptop browser console logs are excluded from this public page.</p>
+    <p>The public view excludes candidate details, credentials, raw responses, and laptop browser console logs. Administrator lookup output shows the saved extension result, with contact suppression applied.</p>
     <p id="message" role="alert"></p>
   </main>
   <script>
@@ -77,6 +79,7 @@
     let pageBefore = 0;
     let nextBefore = null;
     let lookupItems = [];
+    let adminToken = "";
     function message(value) { el("message").textContent = value || ""; }
     function cell(row, value, className = "") {
       const td = document.createElement("td");
@@ -87,13 +90,15 @@
     function renderRows() {
       const filter = el("filter").value.trim().toLowerCase();
       const visible = lookupItems.filter((item) => !filter || [item.request_id, item.hub_job_id,
-        item.status, item.source, item.error].some((value) => String(value || "").toLowerCase().includes(filter)));
+        item.status, item.source, item.error, item.candidate_name, item.location]
+        .some((value) => String(value || "").toLowerCase().includes(filter)));
       el("rows").replaceChildren();
       el("empty").classList.toggle("hidden", visible.length > 0);
       for (const item of visible) {
         const row = document.createElement("tr");
         cell(row, new Date(item.created * 1000).toLocaleString());
         cell(row, item.request_id);
+        if (adminToken) { cell(row, item.candidate_name); cell(row, item.location); }
         cell(row, item.status, "status " + item.status);
         cell(row, item.source);
         cell(row, item.elapsed_seconds + "s");
@@ -101,6 +106,7 @@
         cell(row, item.hub_job_id);
         cell(row, item.hub_status);
         cell(row, item.error, "error");
+        if (adminToken) cell(row, JSON.stringify(item.output || {}), "payload");
         el("rows").append(row);
       }
       el("older").disabled = !nextBefore || lookupItems.length < 50;
@@ -158,8 +164,8 @@
         el("apiRows").append(row);
       }
     }
-    async function getJson(path) {
-      const response = await fetch(path, { cache: "no-store" });
+    async function getJson(path, token = "") {
+      const response = await fetch(path, { cache: "no-store", headers: token ? {"X-HealthBoard-Extension-Token": token} : {} });
       const data = await response.json();
       if (!response.ok) throw new Error(data.detail || "HTTP " + response.status);
       return data;
@@ -171,8 +177,9 @@
       renderDeliveries("ceipalRows", overview.ceipal, false);
       renderDeliveries("nexusRows", overview.nexus, true);
       renderApi(overview.hub_http_calls);
-      if (pageBefore) {
-        const older = await getJson("/diagnostics/lookups?limit=50&before_id=" + pageBefore);
+      if (pageBefore || adminToken) {
+        const path = adminToken ? "/diagnostics/private-lookups" : "/diagnostics/lookups";
+        const older = await getJson(path + "?limit=50&before_id=" + pageBefore, adminToken);
         lookupItems = older.items || [];
         nextBefore = older.next_before_id;
       } else {
@@ -186,6 +193,30 @@
     el("latest").addEventListener("click", () => { pageBefore = 0; load().catch((error) => message(error.message)); });
     el("older").addEventListener("click", () => { if (nextBefore) { pageBefore = nextBefore; load().catch((error) => message(error.message)); } });
     el("filter").addEventListener("input", renderRows);
+    el("showDetails").addEventListener("click", async () => {
+      const token = el("adminToken").value.trim();
+      if (!token) { message("Enter an administrator extension token."); return; }
+      try {
+        await getJson("/diagnostics/private-lookups?limit=1", token);
+        adminToken = token;
+        el("adminToken").value = "";
+        el("adminToken").classList.add("hidden");
+        el("showDetails").classList.add("hidden");
+        el("hideDetails").classList.remove("hidden");
+        document.querySelectorAll(".privateColumn").forEach((node) => node.classList.remove("hidden"));
+        await load();
+      } catch (error) { message(error.message); }
+    });
+    el("hideDetails").addEventListener("click", () => {
+      adminToken = "";
+      el("adminToken").value = "";
+      el("adminToken").classList.remove("hidden");
+      el("showDetails").classList.remove("hidden");
+      el("hideDetails").classList.add("hidden");
+      document.querySelectorAll(".privateColumn").forEach((node) => node.classList.add("hidden"));
+      pageBefore = 0;
+      load().catch((error) => message(error.message));
+    });
     setInterval(() => { if (!document.hidden && pageBefore === 0) load().catch((error) => message(error.message)); }, 10000);
     load().catch((error) => message(error.message));
   </script>

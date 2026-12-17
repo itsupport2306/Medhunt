@@ -625,6 +625,43 @@ def diagnostics_lookups(request: Request, limit: int = 50, before_id: int = 0):
     )
 
 
+@app.get("/diagnostics/private-lookups")
+def diagnostics_private_lookups(request: Request, limit: int = 50, before_id: int = 0):
+    """Show candidate identity and saved lookup output to administrators only."""
+    _require_diagnostics_admin(request)
+    jobs = store.recent_experimental_lookup_jobs(limit=limit, before_id=before_id)
+    candidates = {
+        int(candidate["id"]): candidate
+        for candidate in store.get_candidates(job["candidate_id"] for job in jobs)
+    }
+    items = []
+    for job in jobs:
+        item = _public_diagnostic_lookup_item(job)
+        candidate = candidates.get(int(job.get("candidate_id") or 0), {})
+        result = job.get("result") or {}
+        if not isinstance(result, dict):
+            result = {}
+        # Use the saved, DNC-filtered extension result. Raw upstream payloads
+        # may contain additional personal data or secrets and stay out of lists.
+        output = {
+            "status": str(result.get("status") or item["status"])[:40],
+            "source": item["source"],
+            "emails": [str(value) for value in (result.get("emails") or []) if isinstance(value, str)][:30],
+            "phones": [str(value) for value in (result.get("phones") or []) if isinstance(value, str)][:30],
+            "error": item["error"],
+        }
+        item.update({
+            "candidate_name": str(candidate.get("name") or "")[:240],
+            "location": str(candidate.get("location") or "")[:240],
+            "output": output,
+        })
+        items.append(item)
+    return JSONResponse(
+        {"items": items, "next_before_id": jobs[-1]["id"] if jobs else None},
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 def _diagnostic_error_category(error: str) -> str:
     """Map untrusted upstream text to a fixed, public troubleshooting label."""
     value = str(error or "").casefold()
