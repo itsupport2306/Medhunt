@@ -1845,7 +1845,9 @@ def _recover_batch_resume(candidate, user_id, data, extraction):
     peer, rebound = match
     target = store.get_candidate(peer["id"])
     if not target or any(target.get(k) != peer.get(k) for k in
-                         ("source", "source_id", "name", "location", "notes")):
+                         ("source", "source_id", "name")):
+        return False
+    if not resume_identity.api_name(target):
         return False
     if ats_routing.stored(target, user_id)["destination"] != destination:
         return False

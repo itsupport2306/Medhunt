@@ -11,7 +11,7 @@ from reportlab.pdfgen.canvas import Canvas
 import api
 from sourcing import (
     ceipal_delivery, config, contact_access, healthboard_auth, nexus_delivery,
-    resume_enrichment, resume_identity, store,
+    quick_sourcer_client, resume_enrichment, resume_identity, store,
 )
 
 OWNER = "recruiter-1"
@@ -63,10 +63,18 @@ def sent(monkeypatch):
 def candidate(destination, name="Anna Reed", source_id="a", city="Boston, MA"):
     cid = store.add_candidate(name, city, source="indeed", source_id=source_id,
                               notes="Employer: Meridian Ridge Hospital")
+    set_api_record(cid, name)
     store.set_candidate_ats_route(cid, OWNER, destination, {
         "nexus_classification": {"offering": "Nursing", "profession": "RN", "specialty": "ICU"},
     })
     return cid
+
+
+def set_api_record(cid, name):
+    quick_sourcer_client.apply_to_candidate(cid, {
+        "status": "found", "name": name, "emails": [f"user{cid}@example.test"],
+        "current_address": {"city": "Seattle", "state": "WA"},
+    })
 
 
 def batch(ids, destination, owner=OWNER):
@@ -139,8 +147,8 @@ def test_legacy_mismatch_never_downloaded_or_sent(sent, dest):
     assert not sent
 
 
-@pytest.mark.parametrize("case", ["different_recruiter", "no_history", "duplicate",
-                                  "different_city", "existing", "different_route"])
+@pytest.mark.parametrize("case", ["different_recruiter", "missing_api", "duplicate",
+                                  "conflicting_api", "existing", "different_route"])
 def test_never_guess_a_replacement(sent, case):
     wrong = candidate("nexus", "Linda Cooper", "b", "Chicago, IL")
     dest = "ceipal" if case == "different_route" else "nexus"
@@ -151,8 +159,11 @@ def test_never_guess_a_replacement(sent, case):
     batch(ids, "nexus", "another" if case == "different_recruiter" else OWNER)
     if case == "existing":
         store.attach_resume(cid, "prior.pdf", pdf())
-    rejected(wrong, pdf(city="Denver, CO" if case == "different_city" else "Boston, MA",
-                        company="Other Company" if case == "no_history" else "Meridian Ridge Hospital"))
+    if case == "missing_api":
+        store.update_candidate(cid, verification={})
+    if case == "conflicting_api":
+        set_api_record(cid, "Linda Cooper")
+    rejected(wrong, pdf())
     assert sum(len(store.list_resumes(i)) for i in ids) == int(case == "existing")
     assert not nexus_delivery.process_once() and not ceipal_delivery.process_once()
     assert not sent
@@ -165,7 +176,6 @@ def test_bad_capture_cannot_modify_profile_or_use_generated_page_as_proof(sent):
                                   source_id="a", notes="Wrong notes")
     rejected(cid, pdf("Linda Cooper"), profile=profile)
     assert store.get_candidate(cid)["notes"] == person["notes"]
-    rejected(cid, pdf(city="Denver, CO"))
     rejected(cid, b"%PDF-broken")
     blank = PdfWriter()
     blank.add_blank_page(width=612, height=792)
@@ -183,6 +193,51 @@ def test_work_city_does_not_conflict_with_home(sent):
     cid = candidate("ceipal")
     api._store_resume_pdf(cid, "anna.pdf", pdf(city=""), OWNER)
     check_delivery("ceipal", cid, sent)
+
+
+@pytest.mark.parametrize("dest", ["nexus", "ceipal"])
+@pytest.mark.parametrize("recover", [False, True])
+def test_location_and_history_do_not_gate_matching_names(sent, dest, recover):
+    cid = candidate(dest)
+    data = pdf(city="Denver, CO", company="Other Company")
+    if recover:
+        wrong = candidate(dest, "Linda Cooper", "b", "Denver, CO")
+        batch([wrong, cid], dest)
+        rejected(wrong, data)
+        assert not store.list_resumes(wrong)
+    else:
+        api._store_resume_pdf(cid, "anna.pdf", data, OWNER)
+    saved, = store.eligible_resumes(cid)
+    parsed = store.get_resume_extraction(saved["id"], cid)["extraction"]
+    assert "location" in parsed["conflicts"]
+    assert "city" not in parsed["accepted"]
+    assert store.get_candidate(cid)["location"] == "Boston, MA"
+    assert api.get_resume(cid, saved["id"]).status_code == 200
+    check_delivery(dest, cid, sent)
+
+
+@pytest.mark.parametrize("name", ["Linda Cooper", "Anna Jane Reed", "", "Unknown"])
+def test_wrong_or_unreadable_api_name_cannot_supply_contact_page(sent, name):
+    cid = candidate("ceipal")
+    set_api_record(cid, name)
+    rejected(cid, pdf("Anna Rose Reed"))
+    assert not store.list_resumes(cid) and not store.get_ceipal_delivery(cid, OWNER)
+
+
+@pytest.mark.parametrize("dest", ["nexus", "ceipal"])
+def test_changed_api_name_blocks_download_and_queued_upload(sent, dest):
+    cid = candidate(dest)
+    saved = api._store_resume_pdf(cid, "anna.pdf", pdf(), OWNER)
+    set_api_record(cid, "Linda Cooper")
+    assert not store.eligible_resumes(cid)
+    with pytest.raises(HTTPException) as exc:
+        api.get_resume(cid, saved["id"])
+    assert exc.value.status_code == 409
+    if dest == "ceipal":
+        assert ceipal_delivery.process_once()["status"] == "failed"
+    else:
+        assert nexus_delivery.process_once()["status"] == "review"
+    assert not sent
 
 
 def test_browser_capture_preserves_source_id_and_tenant_nexus_queue(sent, monkeypatch):

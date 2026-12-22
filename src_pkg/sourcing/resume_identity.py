@@ -2,9 +2,8 @@
 from __future__ import annotations
 
 import hashlib
-import re
 
-from . import config, person_name, resume_enrichment, resume_extraction, source_context
+from . import config, person_name, resume_enrichment, resume_extraction
 
 
 class IdentityHold(ValueError):
@@ -13,10 +12,6 @@ class IdentityHold(ValueError):
 
 def applies(candidate):
     return str(candidate.get("source") or "").strip().casefold() == "indeed"
-
-
-def _key(value):
-    return " ".join(re.findall(r"[^\W_]+", str(value or "").casefold()))
 
 
 def names_match(left, right):
@@ -29,17 +24,15 @@ def names_match(left, right):
                for x, y in zip(a["middle"], b["middle"]))
 
 
-def _history_matches(candidate, fields):
-    context = source_context.extract(candidate)
-    for group, section in (("companies", "work_history"), ("schools", "education")):
-        evidence = [" " + _key(v) + " " for v in fields.get(section) or []]
-        for item in context[group]:
-            label = _key(item)
-            if len(label) >= 10 and len(label.split()) >= 2 and any(
-                " " + label + " " in line for line in evidence
-            ):
-                return True
-    return False
+def api_name(candidate):
+    """None means no Quick Sourcer match yet. An unnamed hit cannot verify contacts."""
+    verification = candidate.get("verification") or {}
+    if not isinstance(verification, dict) or verification.get("source") != "quick_sourcer":
+        return None
+    record = verification.get("record") or {}
+    if not record and verification.get("identity_status") == "unverified":
+        return None
+    return str(record.get("name") or "").strip() if isinstance(record, dict) else ""
 
 
 def reason(candidate, parsed):
@@ -60,19 +53,20 @@ def reason(candidate, parsed):
         return "unreadable"
     if not names_match(candidate.get("name"), fields["full_name"]):
         return "name"
-    # Recheck against the current profile, even if the extraction predates an edit.
-    place = resume_extraction._candidate_location(candidate)
-    for attr in ("city", "state"):
-        expected, actual = _key(getattr(place, attr)), _key(fields.get(attr))
-        if expected and actual and expected != actual:
-            return "location"
-    if parsed.get("conflicts"):
-        return "conflict"
+    # A missing middle name on the profile cannot bridge two opposing middle
+    # names on the PDF and the API result. Compare all three pairs directly.
+    contact = api_name(candidate)
+    if contact is not None and not (
+        names_match(contact, candidate.get("name")) and names_match(contact, fields["full_name"])
+    ):
+        return "api_name"
+    # Location conflicts are retained for field merging only. Older extractions
+    # can contain stale conflicts, so always evaluate the current names above.
     return ""
 
 
 def recovery_target(peers, parsed):
-    """Only consider one independently corroborated, successful batch member."""
+    """Only consider a unique batch member with a matching API result."""
     fields = parsed["fields"]
     matches = [p for p in peers if names_match(p["name"], fields["full_name"])]
     if len(matches) != 1:
@@ -80,11 +74,7 @@ def recovery_target(peers, parsed):
     target = matches[0]
     if not target["eligible"] or not target.get("source_id"):
         return None
-    place = resume_extraction._candidate_location(target)
-    if not all(_key(fields.get(key)) and _key(fields[key]) == _key(getattr(place, key))
-               for key in ("city", "state")):
-        return None
-    if not _history_matches(target, fields):
+    if not api_name(target):
         return None
     # Recompute accepted fields for the correct profile, without re-running OCR.
     accepted, conflicts = resume_extraction._accepted(fields, parsed["confidence"], target)

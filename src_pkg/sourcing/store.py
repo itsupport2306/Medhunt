@@ -3578,7 +3578,7 @@ def resume_batch_peers(candidate_id, user_id, destination):
         if not job["run_id"] or job["status"] != "succeeded" or job["delivery_target"] != destination:
             return []
         rows = connection.execute(
-            """SELECT c.id,c.name,c.source_id,c.source,c.location,c.notes,
+            """SELECT c.id,c.name,c.source_id,c.source,c.location,c.verification,
                       CASE WHEN q.status='succeeded' AND q.delivery_target=? AND a.destination=?
                          AND NOT EXISTS (SELECT 1 FROM resumes r WHERE r.candidate_id=c.id)
                          AND NOT EXISTS (SELECT 1 FROM contact_lookup_queue q2
@@ -3592,7 +3592,15 @@ def resume_batch_peers(candidate_id, user_id, destination):
             (destination, destination, job["run_id"], user_id, job["job_source"], candidate_id,
              job["created"] - 300, job["created"] + 300),
         ).fetchall()
-    return [dict(row) for row in rows] if len(rows) <= 100 else []
+    if len(rows) > 100:
+        return []
+    peers = [dict(row) for row in rows]
+    for peer in peers:
+        try:
+            peer["verification"] = json.loads(peer["verification"] or "{}")
+        except (TypeError, ValueError):
+            peer["eligible"] = False
+    return peers
 
 
 def _eligible_resumes(connection, ids):
@@ -3602,7 +3610,7 @@ def _eligible_resumes(connection, ids):
     rows = connection.execute(
         f"""SELECT r.id,r.candidate_id,r.filename,r.mime_type,r.size,r.storage_provider,
                    r.object_key,r.bucket,r.public_url,r.checksum_sha256,r.etag,r.created,
-                   c.source,c.name,c.location,x.extraction
+                   c.source,c.name,c.verification,x.extraction
             FROM resumes r JOIN candidates c ON c.id=r.candidate_id
             LEFT JOIN resume_extractions x ON x.resume_id=r.id AND x.candidate_id=r.candidate_id
                 AND LOWER(TRIM(c.source))='indeed'
@@ -3611,10 +3619,11 @@ def _eligible_resumes(connection, ids):
     )
     for row in rows:
         data = dict(row)
-        candidate = {key: data.pop(key) for key in ("source", "name", "location")}
+        candidate = {key: data.pop(key) for key in ("source", "name", "verification")}
         raw = data.pop("extraction")
         if resume_identity.applies(candidate):
             try:
+                candidate["verification"] = json.loads(candidate["verification"] or "{}")
                 parsed = json.loads(raw or "{}")
             except (TypeError, ValueError):
                 continue

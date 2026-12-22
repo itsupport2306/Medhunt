@@ -405,6 +405,7 @@ def test_approved_quick_sourcer_record_queues_existing_resume(monkeypatch):
         verification={
             "source": "quick_sourcer",
             "record": {
+                "name": "Jane Doe",
                 "phones": [{"value": "(404) 555-0199", "type": "Wireless"}],
             },
         },
