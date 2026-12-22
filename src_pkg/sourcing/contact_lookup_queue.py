@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import queue
+from collections import deque
 import threading
 import time
 
@@ -13,12 +13,7 @@ from . import (
 )
 
 
-_STOP = threading.Event()
-_THREADS: list[threading.Thread] = []
-_DISPATCH_THREAD: threading.Thread | None = None
-_READY_JOBS: queue.Queue = queue.Queue(
-    maxsize=config.CONTACT_LOOKUP_MAX_CONCURRENT,
-)
+_IDLE_SECONDS = 30.0
 _THREAD_LOCK = threading.Lock()
 # Quick Sourcer lookups can take up to 150 seconds. Do not replay a slow or
 # failed extension request from the backend; return its terminal failure so
@@ -284,74 +279,127 @@ def process_once() -> dict | None:
     return _process_job(job) if job else None
 
 
-def _run() -> None:
-    while not _STOP.is_set():
-        try:
-            job = _READY_JOBS.get(timeout=1.0)
-        except queue.Empty:
-            continue
-        try:
-            _process_job(job)
-        except Exception:
-            logging.getLogger("medhunt.lookup").exception("Contact lookup queue worker failed")
-        finally:
-            _READY_JOBS.task_done()
+class _LookupPool:
+    """One dispatcher per lifespan. Claim only as many jobs as can run now."""
+
+    def __init__(self, limit: int):
+        self.limit = limit
+        self.stop = threading.Event()
+        self.submitted = threading.Event()
+        self.changed = threading.Condition()
+        self.ready = deque()
+        self.workers: set[threading.Thread] = set()
+        self.busy = 0
+        self.dispatcher = threading.Thread(
+            target=self.dispatch, name="contact-lookup-dispatcher", daemon=True,
+        )
+
+    def run(self) -> None:
+        while True:
+            with self.changed:
+                self.changed.wait_for(
+                    lambda: self.ready or self.stop.is_set(), timeout=_IDLE_SECONDS,
+                )
+                if not self.ready or self.stop.is_set():
+                    # Retire under the same lock used to count available workers.
+                    self.workers.remove(threading.current_thread())
+                    return
+                job = self.ready.popleft()
+                self.busy += 1
+            try:
+                _process_job(job)
+            except Exception:
+                logging.getLogger("medhunt.lookup").exception("Contact lookup queue worker failed")
+            finally:
+                del job
+                with self.changed:
+                    was_full = self.busy + len(self.ready) == self.limit
+                    self.busy -= 1
+                    if was_full:
+                        self.changed.notify_all()
+
+    def dispatch(self) -> None:
+        while not self.stop.is_set():
+            with self.changed:
+                self.changed.wait_for(
+                    lambda: self.stop.is_set() or self.busy + len(self.ready) < self.limit,
+                )
+                if self.stop.is_set():
+                    return
+                capacity = self.limit - self.busy - len(self.ready)
+            # Clear before claiming so an enqueue that races a DB read always
+            # wakes us. Retain periodic polls for retries and other processes.
+            self.submitted.clear()
+            try:
+                jobs = store.claim_contact_lookup_jobs(capacity)
+            except Exception:
+                logging.getLogger("medhunt.lookup").exception("Contact lookup dispatcher failed")
+                self.stop.wait(2.0)
+                continue
+            if not jobs:
+                self.submitted.wait(1.0)
+                continue
+            with self.changed:
+                if self.stop.is_set():
+                    return
+                self.ready.extend(jobs)
+                del jobs
+                self.changed.notify_all()
+                while len(self.workers) < min(self.limit, self.busy + len(self.ready)):
+                    worker = threading.Thread(target=self.run, name="contact-lookup-queue", daemon=True)
+                    try:
+                        worker.start()
+                    except RuntimeError:
+                        # Leave the dispatcher alive even if the host is briefly
+                        # out of thread slots. Existing workers can drain ready.
+                        logging.getLogger("medhunt.lookup").exception("Could not start lookup worker")
+                        if self.workers:
+                            break
+                        if self.stop.wait(1.0):
+                            return
+                        continue
+                    self.workers.add(worker)
+
+    def close(self) -> None:
+        self.stop.set()
+        self.submitted.set()
+        with self.changed:
+            self.changed.notify_all()
+            threads = [self.dispatcher, *self.workers]
+        deadline = time.monotonic() + 3.0
+        for thread in threads:
+            thread.join(timeout=max(0.0, deadline - time.monotonic()))
 
 
-def _dispatch() -> None:
-    """Fill the local worker queue with one durable database claim batch."""
-    while not _STOP.is_set():
-        capacity = max(0, config.CONTACT_LOOKUP_MAX_CONCURRENT - _READY_JOBS.qsize())
-        if not capacity:
-            _STOP.wait(0.25)
-            continue
-        try:
-            jobs = store.claim_contact_lookup_jobs(capacity)
-        except Exception:
-            logging.getLogger("medhunt.lookup").exception("Contact lookup dispatcher failed")
-            _STOP.wait(2.0)
-            continue
-        for job in jobs:
-            if _STOP.is_set():
-                break
-            _READY_JOBS.put(job)
-        if not jobs:
-            _STOP.wait(1.0)
+_pool: _LookupPool | None = None
+
+
+def notify_submission() -> None:
+    pool = _pool
+    if pool:
+        pool.submitted.set()
+
+
+def worker_counts() -> tuple[int, int]:
+    pool = _pool
+    if not pool:
+        return 0, 0
+    with pool.changed:
+        return pool.busy, len(pool.workers)
 
 
 def start() -> None:
-    global _THREADS, _DISPATCH_THREAD
+    global _pool
     with _THREAD_LOCK:
-        if any(thread.is_alive() for thread in _THREADS):
+        if _pool and _pool.dispatcher.is_alive():
             return
-        _STOP.clear()
-        _THREADS = [
-            threading.Thread(
-                target=_run,
-                name=f"contact-lookup-queue-{worker_number:02d}",
-                daemon=True,
-            )
-            for worker_number in range(1, config.CONTACT_LOOKUP_MAX_CONCURRENT + 1)
-        ]
-        _DISPATCH_THREAD = threading.Thread(
-            target=_dispatch,
-            name="contact-lookup-dispatcher",
-            daemon=True,
-        )
-        for thread in _THREADS:
-            thread.start()
-        _DISPATCH_THREAD.start()
+        _pool = _LookupPool(config.CONTACT_LOOKUP_MAX_CONCURRENT)
+        _pool.dispatcher.start()
 
 
 def stop() -> None:
-    global _THREADS, _DISPATCH_THREAD
-    _STOP.set()
-    deadline = time.monotonic() + 3.0
-    if _DISPATCH_THREAD and _DISPATCH_THREAD.is_alive():
-        _DISPATCH_THREAD.join(timeout=max(0.0, deadline - time.monotonic()))
-    for thread in _THREADS:
-        remaining = deadline - time.monotonic()
-        if thread.is_alive() and remaining > 0:
-            thread.join(timeout=remaining)
-    _THREADS = []
-    _DISPATCH_THREAD = None
+    global _pool
+    with _THREAD_LOCK:
+        if _pool:
+            _pool.close()
+            _pool = None

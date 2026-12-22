@@ -21,6 +21,7 @@ import time
 import httpx
 
 from . import config, contact_access, person_name, store
+from .outbound_tls import verified_context
 
 _PROVIDER = "quick_sourcer"
 _MASKED_EMAIL_RE = re.compile(r"\*")
@@ -400,6 +401,7 @@ def _call(method: str, path: str, payload: dict | None = None, *, jobs: bool = F
                 response = httpx.request(
                     method,
                     f"{config.QUICK_SOURCER_JOBS_BASE_URL if jobs and config.QUICK_SOURCER_JOBS_BASE_URL else config.QUICK_SOURCER_BASE_URL}{path}",
+                    verify=verified_context(),
                     json=payload,
                     headers={"X-API-Key": config.QUICK_SOURCER_JOBS_API_KEY if jobs and config.QUICK_SOURCER_JOBS_API_KEY else config.QUICK_SOURCER_API_KEY},
                     timeout=remaining,

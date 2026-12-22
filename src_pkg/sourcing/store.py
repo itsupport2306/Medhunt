@@ -690,8 +690,9 @@ def _conn():
 
                     _POSTGRES_POOL = ConnectionPool(
                         conninfo=config.DATABASE_URL,
-                        min_size=config.DATABASE_POOL_SIZE,
+                        min_size=min(2, config.DATABASE_POOL_SIZE),
                         max_size=config.DATABASE_POOL_SIZE,
+                        max_idle=60.0,
                         timeout=max(60, config.DATABASE_CONNECT_TIMEOUT),
                         configure=configure,
                         kwargs={

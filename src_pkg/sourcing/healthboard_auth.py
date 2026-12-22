@@ -8,11 +8,21 @@ import time
 import httpx
 
 from . import config
+from .outbound_tls import verified_context
 
 _CACHE_LOCK = threading.Lock()
 _USER_CACHE: dict[str, tuple[float, dict]] = {}
 _LOOKUP_LIMIT_CACHE: dict[str, tuple[float, int]] = {}
 _ATS_CONFIGURATION_CACHE: dict[tuple[str, str], tuple[float, dict]] = {}
+_CACHE_MAX_ENTRIES = 512
+
+
+def _remember(cache, key, value):
+    """Called under _CACHE_LOCK. Bound old tokens even when never used again."""
+    cache.pop(key, None)
+    if len(cache) >= _CACHE_MAX_ENTRIES:
+        cache.pop(next(iter(cache)))
+    cache[key] = value
 
 
 def enabled() -> bool:
@@ -27,6 +37,7 @@ def request_code(email: str, *, client_ip: str = "") -> dict:
     headers = {"X-Forwarded-For": client_ip} if client_ip else None
     response = httpx.post(
         _url("/api/extension/auth/request-code"),
+        verify=verified_context(),
         json={"email": email},
         headers=headers,
         timeout=config.HEALTHBOARD_AUTH_TIMEOUT,
@@ -39,6 +50,7 @@ def verify_code(email: str, code: str, challenge: str, *, client_ip: str = "") -
     headers = {"X-Forwarded-For": client_ip} if client_ip else None
     response = httpx.post(
         _url("/api/extension/auth/verify-code"),
+        verify=verified_context(),
         json={"email": email, "code": code, "challenge": challenge},
         headers=headers,
         timeout=config.HEALTHBOARD_AUTH_TIMEOUT,
@@ -60,6 +72,7 @@ def verify_extension_token(token: str) -> dict:
             return dict(cached[1])
     response = httpx.get(
         _url("/api/extension/auth/me"),
+        verify=verified_context(),
         headers={"X-Capture-Token": supplied},
         timeout=config.HEALTHBOARD_AUTH_TIMEOUT,
     )
@@ -68,7 +81,7 @@ def verify_extension_token(token: str) -> dict:
     if not user.get("user_id"):
         raise ValueError("HealthBoard did not return a user identity")
     with _CACHE_LOCK:
-        _USER_CACHE[key] = (now + config.HEALTHBOARD_AUTH_CACHE_SECONDS, dict(user))
+        _remember(_USER_CACHE, key, (now + config.HEALTHBOARD_AUTH_CACHE_SECONDS, dict(user)))
     return user
 
 
@@ -76,6 +89,7 @@ def report_enrichment(token: str, *, event_id: str, candidate_id: int,
                       status: str, source: str = "", run_id: str = "") -> bool:
     response = httpx.post(
         _url("/api/extension/activity/enrichment"),
+        verify=verified_context(),
         headers={"X-Capture-Token": str(token or "").strip()},
         json={
             "event_id": event_id,
@@ -97,6 +111,7 @@ def report_enrichment_service(*, user_id: str, event_id: str, candidate_id: int,
         return False
     response = httpx.post(
         _url("/api/extension/activity/enrichment/service"),
+        verify=verified_context(),
         headers={"X-Medhunt-Service-Token": token},
         json={
             "user_id": str(user_id), "event_id": str(event_id),
@@ -118,6 +133,7 @@ def report_halo_profile_backfill(*, profile_id: str, candidate_id: int,
         raise RuntimeError("Halo backfill callback is not configured.")
     response = httpx.post(
         _url("/api/extension/medhunt/contact-backfill-result"),
+        verify=verified_context(),
         headers={"X-Medhunt-Service-Token": token},
         json={
             "profile_id": str(profile_id), "candidate_id": int(candidate_id),
@@ -143,6 +159,7 @@ def medhunt_ceipal_candidate(*, user_id: str, candidate: dict) -> dict:
         raise RuntimeError("Halo service access is not configured for Ceipal routing.")
     response = httpx.post(
         _url("/api/extension/medhunt/ceipal-candidate"),
+        verify=verified_context(),
         headers={"X-Medhunt-Service-Token": token},
         json={"user_id": str(user_id or ""), **dict(candidate or {})},
         timeout=config.MEDHUNT_CEIPAL_TIMEOUT_SECONDS,
@@ -173,6 +190,7 @@ def medhunt_contact_lookup_limit(user_id: str) -> int | None:
     try:
         response = httpx.post(
             _url("/api/extension/medhunt/contact-lookup-limit"),
+            verify=verified_context(),
             headers={"X-Medhunt-Service-Token": token},
             json={"user_id": owner},
             timeout=config.HEALTHBOARD_AUTH_TIMEOUT,
@@ -186,13 +204,14 @@ def medhunt_contact_lookup_limit(user_id: str) -> int | None:
             cached = _LOOKUP_LIMIT_CACHE.get(owner)
             return cached[1] if cached else None
     with _CACHE_LOCK:
-        _LOOKUP_LIMIT_CACHE[owner] = (now + 60, limit)
+        _remember(_LOOKUP_LIMIT_CACHE, owner, (now + 60, limit))
     return limit
 
 
 def list_recruiters(token: str) -> list[dict]:
     response = httpx.get(
         _url("/api/extension/team/recruiters"),
+        verify=verified_context(),
         headers={"X-Capture-Token": str(token or "").strip()},
         timeout=config.HEALTHBOARD_AUTH_TIMEOUT,
     )
@@ -204,6 +223,7 @@ def list_recruiters(token: str) -> list[dict]:
 def assign_conversation(token: str, *, conversation: dict, recruiter_user_id: str) -> dict:
     response = httpx.post(
         _url("/api/extension/medhunt/conversations/assign"),
+        verify=verified_context(),
         headers={"X-Capture-Token": str(token or "").strip()},
         json={
             "conversation_id": str(conversation.get("id") or ""),
@@ -225,6 +245,7 @@ def medhunt_zoom_sms_sender(token: str) -> dict | None:
         return None
     response = httpx.get(
         _url("/api/extension/medhunt/sms-sender"),
+        verify=verified_context(),
         headers={"X-Capture-Token": supplied},
         timeout=config.HEALTHBOARD_AUTH_TIMEOUT,
     )
@@ -246,6 +267,7 @@ def organization_zoom_access(employer_id: str) -> str:
         return ""
     response = httpx.post(
         _url("/api/extension/medhunt/zoom-access"),
+        verify=verified_context(),
         headers={"X-Medhunt-Service-Token": config.MEDHUNT_HEALTHBOARD_SERVICE_TOKEN},
         json={"employer_id": employer_id},
         timeout=config.HEALTHBOARD_AUTH_TIMEOUT,
@@ -270,6 +292,7 @@ def organization_ats_configuration(user_id: str, provider: str) -> dict:
             return dict(cached[1])
     response = httpx.post(
         _url("/api/extension/medhunt/ats-configuration"),
+        verify=verified_context(),
         headers={"X-Medhunt-Service-Token": config.MEDHUNT_HEALTHBOARD_SERVICE_TOKEN},
         json={"user_id": owner, "provider": destination},
         timeout=config.HEALTHBOARD_AUTH_TIMEOUT,
@@ -281,7 +304,7 @@ def organization_ats_configuration(user_id: str, provider: str) -> dict:
         result["_managed"] = True
         result["_configured"] = bool(payload.get("configured"))
     with _CACHE_LOCK:
-        _ATS_CONFIGURATION_CACHE[key] = (now + 5, dict(result))
+        _remember(_ATS_CONFIGURATION_CACHE, key, (now + 5, dict(result)))
     return result
 
 
@@ -293,6 +316,7 @@ def report_message_event(*, event_id: str, conversation: dict, event_type: str,
         return False
     response = httpx.post(
         _url("/api/extension/medhunt/events"),
+        verify=verified_context(),
         headers={"X-Medhunt-Service-Token": token},
         json={
             "event_id": str(event_id),

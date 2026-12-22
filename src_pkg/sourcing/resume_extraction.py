@@ -11,6 +11,7 @@ never replaces trusted contact data or a conflicting platform identity.
 """
 from __future__ import annotations
 
+from contextlib import closing
 from dataclasses import dataclass
 from io import BytesIO
 import os
@@ -184,6 +185,19 @@ def _tesseract() -> tuple[str, str]:
     return "", ""
 
 
+def _page_png(page, zoom: float) -> bytes:
+    # Bound large scanned drawings before allocating a native bitmap. Normal
+    # Letter/A4 pages at the configured DPI keep their original resolution.
+    width, height = page.get_size()
+    if width <= 0 or height <= 0:
+        raise ValueError("Invalid PDF page size")
+    scale = min(zoom, (8_000_000 / (width * height)) ** 0.5, 8192 / max(width, height))
+    with closing(page.render(scale=scale)) as bitmap:
+        with closing(bitmap.to_pil()) as image, BytesIO() as buffer:
+            image.save(buffer, format="PNG")
+            return buffer.getvalue()
+
+
 def _ocr_pages(data: bytes, indexes: list[int]) -> dict[int, str]:
     command, tessdata = _tesseract()
     if not command or not indexes:
@@ -209,14 +223,8 @@ def _ocr_pages(data: bytes, indexes: list[int]) -> dict[int, str]:
             if index >= len(document):
                 continue
             try:
-                page = document[index]
-                bitmap = page.render(scale=zoom)
-                image = bitmap.to_pil()
-                buffer = BytesIO()
-                image.save(buffer, format="PNG")
-                png = buffer.getvalue()
-                bitmap.close()
-                page.close()
+                with closing(document[index]) as page:
+                    png = _page_png(page, zoom)
                 completed = subprocess.run(
                     [command, "stdin", "stdout", "-l", config.RESUME_OCR_LANGUAGE, "--psm", "6"],
                     input=png,
@@ -234,6 +242,8 @@ def _ocr_pages(data: bytes, indexes: list[int]) -> dict[int, str]:
                     result[index] = completed.stdout.decode("utf-8", errors="replace")
             except (OSError, subprocess.SubprocessError, ValueError):
                 continue
+            finally:
+                png = None
     finally:
         document.close()
     return result

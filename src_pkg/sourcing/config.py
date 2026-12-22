@@ -150,6 +150,9 @@ if _invalid_extension_origins:
         "MEDHUNT_EXTENSION_ORIGINS contains an invalid browser extension origin."
     )
 _hosted_runtime = os.getenv("RENDER", "").strip().lower() in ("1", "true", "yes")
+RENDER_MEMORY_MONITOR = _hosted_runtime and os.getenv(
+    "RENDER_MEMORY_MONITOR", "1",
+).strip().lower() in ("1", "true", "yes")
 EXTENSION_ALLOW_UNLISTED_ORIGINS = os.getenv(
     "MEDHUNT_ALLOW_UNLISTED_EXTENSION_ORIGINS",
     "0" if _hosted_runtime else "1",

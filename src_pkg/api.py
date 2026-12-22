@@ -35,7 +35,7 @@ from sourcing import (
     person_name, phone_policy, quick_sourcer_client,
     nexus_delivery, resume_extraction, watcher_notifications, healthboard_auth,
     profile_resume, zoom_sms,
-    contact_lookup_queue, ats_routing, ceipal_delivery, nexus_taxonomy, nexus_sync,
+    contact_lookup_queue, ats_routing, ceipal_delivery, nexus_taxonomy, nexus_sync, memory_monitor,
 )
 
 
@@ -54,9 +54,12 @@ async def lifespan(_app: FastAPI):
     nexus_delivery.start()
     ceipal_delivery.start()
     contact_lookup_queue.start()
+    monitor = memory_monitor.start() if config.RENDER_MEMORY_MONITOR else None
     try:
         yield
     finally:
+        if monitor is not None:
+            monitor.set()
         contact_lookup_queue.stop()
         ceipal_delivery.stop()
         nexus_delivery.stop()
@@ -971,12 +974,9 @@ def ceipal_delivery_summary(body: NexusDeliverySummaryIn, request: Request):
         return {"enabled": False, "destination": "nexus", "selected": len(ids), "items": []}
     user_id = str(actor.get("sub") or "local")
     rows = store.get_ceipal_delivery_summary_rows(ids, user_id)
-    contactable_ids = {
-        int(candidate["id"])
-        for candidate in contact_access.project_candidates(store.get_candidates(ids))
-        if candidate.get("contacts_trusted") is True
-        and (candidate.get("emails") or candidate.get("phones"))
-    }
+    # The extension polls repeatedly. Only unresolved rows need candidate
+    # records and the DNC projection. Completed deliveries use the route alone.
+    unresolved = []
     counts = {"uploaded": 0, "pending": 0, "already_in_ceipal": 0,
               "waiting_for_resume": 0, "not_sent": 0, "failed": 0}
     items = []
@@ -1000,12 +1000,28 @@ def ceipal_delivery_summary(body: NexusDeliverySummaryIn, request: Request):
                 group = "failed"
                 reason = str(upload.get("error") or route.get("last_error") or
                              "Ceipal delivery outcome could not be confirmed.")[:240]
-            elif candidate_id not in contactable_ids:
-                group, reason = "not_sent", "No verified email or phone number was found."
             else:
-                group, reason = "waiting_for_resume", "Resume has not been saved for Ceipal delivery."
+                unresolved.append(candidate_id)
+                items.append({"candidate_id": candidate_id})
+                continue
         counts[group] += 1
         items.append({"candidate_id": candidate_id, "group": group, "reason": reason})
+    if unresolved:
+        contactable_ids = {
+            int(candidate["id"])
+            for candidate in contact_access.project_candidates(store.get_candidates(unresolved))
+            if candidate.get("contacts_trusted") is True
+            and (candidate.get("emails") or candidate.get("phones"))
+        }
+        for item in items:
+            if "group" in item:
+                continue
+            if item["candidate_id"] in contactable_ids:
+                group, reason = "waiting_for_resume", "Resume has not been saved for Ceipal delivery."
+            else:
+                group, reason = "not_sent", "No verified email or phone number was found."
+            item.update(group=group, reason=reason)
+            counts[group] += 1
     return {"enabled": True, "destination": "ceipal", "selected": len(ids),
             **counts, "items": items}
 
@@ -1052,6 +1068,7 @@ def _enqueue_contact_lookups(body: ContactLookupBatchIn, request: Request, *, jo
             429,
             f"{exc} You currently have {exc.active} active and requested {exc.requested} more.",
         ) from exc
+    contact_lookup_queue.notify_submission()
     return {"status": "queued", "run_id": body.run_id, "items": [
         _public_contact_lookup_job(item) for item in items
     ]}
@@ -1079,6 +1096,8 @@ def update_contact_lookup_queue_control(body: ContactLookupControlIn, request: R
     result = store.set_contact_lookup_paused(
         str(actor.get("sub") or "local"), body.paused,
     )
+    if not body.paused:
+        contact_lookup_queue.notify_submission()
     result["selection_limit"] = store.contact_lookup_user_limit(
         limit_override=healthboard_auth.medhunt_contact_lookup_limit(
             str(actor.get("sub") or "local"),
@@ -1978,7 +1997,7 @@ def attach_captured_resume(cid: int, body: ResumeCaptureIn, request: Request):
         cid, ats_routing.destination_for(actor), str(actor.get("sub") or ""),
     )
     encoded = body.content_base64.strip()
-    if encoded.lower().startswith("data:") and "," in encoded:
+    if encoded[:5].lower() == "data:" and "," in encoded:
         encoded = encoded.split(",", 1)[1]
     if not encoded or len(encoded) > (config.RESUME_MAX_BYTES * 2):
         raise HTTPException(400, "Captured resume is empty or exceeds the configured size limit.")
@@ -1986,6 +2005,7 @@ def attach_captured_resume(cid: int, body: ResumeCaptureIn, request: Request):
         data = base64.b64decode(encoded, validate=True)
     except (binascii.Error, ValueError):
         raise HTTPException(400, "Captured resume data is not valid base64.")
+    del encoded
     pdf_start = data.find(b"%PDF-")
     if pdf_start < 0:
         raise HTTPException(400, "Captured resume is not a valid PDF.")
