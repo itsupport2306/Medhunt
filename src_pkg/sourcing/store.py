@@ -190,6 +190,8 @@ CREATE INDEX IF NOT EXISTS idx_contact_lookup_processing_lease
   ON contact_lookup_queue(status, lease_until, updated);
 CREATE INDEX IF NOT EXISTS idx_contact_lookup_priority
   ON contact_lookup_queue(status, job_source, priority, next_attempt_at, created);
+CREATE INDEX IF NOT EXISTS idx_lookup_owner_created
+  ON contact_lookup_queue(requested_by, created, candidate_id);
 CREATE INDEX IF NOT EXISTS idx_nexus_deliveries_ready
   ON nexus_deliveries(status, next_attempt_at, lease_until);
 CREATE INDEX IF NOT EXISTS idx_ceipal_resume_deliveries_ready
@@ -474,6 +476,8 @@ _POSTGRES_SCHEMA = (
     "ON contact_lookup_queue(status, lease_until, updated)",
     "CREATE INDEX IF NOT EXISTS idx_contact_lookup_priority "
     "ON contact_lookup_queue(status, job_source, priority, next_attempt_at, created)",
+    "CREATE INDEX IF NOT EXISTS idx_lookup_owner_created "
+    "ON contact_lookup_queue(requested_by, created, candidate_id)",
     "CREATE INDEX IF NOT EXISTS idx_nexus_deliveries_ready "
     "ON nexus_deliveries(status, next_attempt_at, lease_until)",
     "CREATE INDEX IF NOT EXISTS idx_ceipal_resume_deliveries_ready "
@@ -556,7 +560,7 @@ _POSTGRES_REQUIRED_INDEXES = (
     "idx_resume_extractions_candidate", "idx_provider_lookups_run",
     "idx_lookup_run_items_run", "idx_api_request_activity_provider",
     "idx_contact_lookup_queue_ready", "idx_contact_lookup_processing_lease",
-    "idx_contact_lookup_priority",
+    "idx_contact_lookup_priority", "idx_lookup_owner_created",
     "idx_nexus_deliveries_ready",
     "idx_ceipal_resume_deliveries_ready",
     "idx_nexus_one_processing_identity", "idx_nexus_one_active_identity",
@@ -2815,14 +2819,7 @@ def nexus_delivery_summary(candidate_ids, *, waiting_resume_ids=(), waiting_clas
                 f"SELECT id FROM candidates WHERE id IN ({placeholders})", ordered_ids,
             ).fetchall()
         }
-        resumes = {
-            int(row["candidate_id"]): int(row["resume_count"] or 0)
-            for row in connection.execute(
-                f"""SELECT candidate_id,COUNT(*) AS resume_count FROM resumes
-                    WHERE candidate_id IN ({placeholders}) GROUP BY candidate_id""",
-                ordered_ids,
-            ).fetchall()
-        }
+        resumes = {row["candidate_id"]: True for row in _eligible_resumes(connection, ordered_ids)}
         rows = connection.execute(
             f"""SELECT * FROM nexus_deliveries
                 WHERE candidate_id IN ({placeholders}) ORDER BY created,id""",
@@ -3472,6 +3469,8 @@ def attach_resume(
     queue_nexus=False,
     requested_by="",
     extraction=None,
+    require_empty=False,
+    tenant_nexus_enabled=False,
 ):
     if not get_candidate(candidate_id):
         raise ValueError("candidate not found")
@@ -3497,6 +3496,11 @@ def attach_resume(
                    SET touched=excluded.touched""",
                 (int(candidate_id), now),
             )
+            if require_empty and connection.execute(
+                "SELECT 1 FROM resumes WHERE candidate_id=? LIMIT 1", (candidate_id,),
+            ).fetchone():
+                from .resume_identity import IdentityHold
+                raise IdentityHold("existing_resume")
             if checksum:
                 row = connection.execute(
                     """SELECT id,candidate_id,filename,mime_type,size,
@@ -3527,7 +3531,7 @@ def attach_resume(
                 _save_resume_extraction(
                     connection, resume_id, candidate_id, extraction, now=now,
                 )
-            if queue_nexus and getattr(config, "NEXUS_SYNC_ENABLED", False):
+            if queue_nexus and (tenant_nexus_enabled or config.NEXUS_SYNC_ENABLED):
                 _enqueue_nexus_delivery(
                     connection, candidate_id, resume_id, checksum, requested_by,
                 )
@@ -3554,6 +3558,74 @@ def attach_resume(
         "deduplicated": False,
         "created": now,
     }
+
+
+def resume_batch_peers(candidate_id, user_id, destination):
+    """Only a recent, unambiguous successful lookup can anchor a correction."""
+    if not user_id or user_id == "local":
+        return []
+    with _conn() as connection:
+        anchors = connection.execute(
+            """SELECT run_id,job_source,created,status,delivery_target FROM contact_lookup_queue
+               WHERE candidate_id=? AND requested_by=? AND created>=?
+                 AND job_source IN ('extension','experimental_extension')
+               ORDER BY created DESC,id DESC LIMIT 2""",
+            (candidate_id, user_id, time.time() - 3600),
+        ).fetchall()
+        if len(anchors) != 1:
+            return []
+        job = anchors[0]
+        if not job["run_id"] or job["status"] != "succeeded" or job["delivery_target"] != destination:
+            return []
+        rows = connection.execute(
+            """SELECT c.id,c.name,c.source_id,c.source,c.location,c.notes,
+                      CASE WHEN q.status='succeeded' AND q.delivery_target=? AND a.destination=?
+                         AND NOT EXISTS (SELECT 1 FROM resumes r WHERE r.candidate_id=c.id)
+                         AND NOT EXISTS (SELECT 1 FROM contact_lookup_queue q2
+                             WHERE q2.candidate_id=c.id AND q2.requested_by=q.requested_by
+                               AND q2.created>q.created)
+                      THEN 1 ELSE 0 END AS eligible
+               FROM contact_lookup_queue q JOIN candidates c ON c.id=q.candidate_id
+               LEFT JOIN medhunt_ats_routes a ON a.candidate_id=q.candidate_id AND a.user_id=q.requested_by
+               WHERE q.run_id=? AND q.requested_by=? AND q.job_source=? AND q.candidate_id<>?
+                 AND q.created BETWEEN ? AND ? AND LOWER(c.source)='indeed' LIMIT 101""",
+            (destination, destination, job["run_id"], user_id, job["job_source"], candidate_id,
+             job["created"] - 300, job["created"] + 300),
+        ).fetchall()
+    return [dict(row) for row in rows] if len(rows) <= 100 else []
+
+
+def _eligible_resumes(connection, ids):
+    """One metadata query, including for empty accounts. Never load PDF bytes on lookups."""
+    from . import resume_identity
+    placeholders = ",".join("?" for _ in ids)
+    rows = connection.execute(
+        f"""SELECT r.id,r.candidate_id,r.filename,r.mime_type,r.size,r.storage_provider,
+                   r.object_key,r.bucket,r.public_url,r.checksum_sha256,r.etag,r.created,
+                   c.source,c.name,c.location,x.extraction
+            FROM resumes r JOIN candidates c ON c.id=r.candidate_id
+            LEFT JOIN resume_extractions x ON x.resume_id=r.id AND x.candidate_id=r.candidate_id
+                AND LOWER(TRIM(c.source))='indeed'
+            WHERE r.candidate_id IN ({placeholders}) ORDER BY r.created DESC,r.id DESC""",
+        ids,
+    )
+    for row in rows:
+        data = dict(row)
+        candidate = {key: data.pop(key) for key in ("source", "name", "location")}
+        raw = data.pop("extraction")
+        if resume_identity.applies(candidate):
+            try:
+                parsed = json.loads(raw or "{}")
+            except (TypeError, ValueError):
+                continue
+            if resume_identity.reason(candidate, parsed):
+                continue
+        yield data
+
+
+def eligible_resumes(candidate_id):
+    with _conn() as connection:
+        return list(_eligible_resumes(connection, [candidate_id]))
 
 
 def list_resumes(candidate_id):

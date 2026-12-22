@@ -464,17 +464,25 @@ def _section_values(lines: list[str], section: str, limit: int = 12) -> list[str
     return _bounded_unique(output, limit)
 
 
-def _fields(text: str) -> tuple[dict[str, Any], dict[str, float]]:
+def _fields(text: str, *, header_only=False) -> tuple[dict[str, Any], dict[str, float]]:
     lines = _bounded_unique((_clean(line) for line in text.splitlines()), limit=1500)
     values: dict[str, Any] = {}
     confidence: dict[str, float] = {}
 
-    parsed_name, name_confidence = _name(lines)
+    identity_lines = lines
+    if header_only:
+        # An employer's city (or a reference's name) is not the applicant's.
+        identity_lines = []
+        for line in lines[:12]:
+            if _key(line.rstrip(":")) in _ALL_HEADINGS:
+                break
+            identity_lines.append(line)
+    parsed_name, name_confidence = _name(identity_lines)
     values.update(parsed_name)
     if parsed_name:
         confidence.update({key: name_confidence for key in parsed_name})
 
-    parsed_location = _location(lines)
+    parsed_location = _location(identity_lines)
     if parsed_location.location:
         values.update({
             "location": parsed_location.location,
@@ -646,10 +654,11 @@ def _accepted(fields: Mapping[str, Any], confidence: Mapping[str, float], candid
     return accepted, sorted(set(conflicts))
 
 
-def extract(data: bytes, candidate: Mapping[str, Any] | None = None) -> dict[str, Any]:
+def extract(data: bytes, candidate: Mapping[str, Any] | None = None, *,
+            require_identity: bool = False) -> dict[str, Any]:
     """Extract a bounded structured projection from a PDF resume.
 
-    Failures never block resume storage.  The return object is safe to persist
+    Identity checks still read embedded text if OCR is disabled. The return object is safe to persist
     privately: it excludes the full document/OCR transcript and contains an
     explicit list of fields approved only for filling platform-data gaps.
     """
@@ -666,7 +675,9 @@ def extract(data: bytes, candidate: Mapping[str, Any] | None = None) -> dict[str
         "accepted": {},
         "conflicts": [],
     }
-    if not config.RESUME_OCR_ENABLED or not isinstance(data, bytes) or not data.startswith(b"%PDF"):
+    if not config.RESUME_OCR_ENABLED and not require_identity:
+        return base
+    if not isinstance(data, bytes) or not data.startswith(b"%PDF"):
         return base
     try:
         pages = _text_pages(data)
@@ -679,7 +690,7 @@ def extract(data: bytes, candidate: Mapping[str, Any] | None = None) -> dict[str
     ]
     base["scanned"] = bool(pages and len(sparse) == len(pages))
     try:
-        ocr = _ocr_pages(data, sparse) if sparse else {}
+        ocr = _ocr_pages(data, sparse) if sparse and config.RESUME_OCR_ENABLED else {}
     except Exception:
         ocr = {}
     combined: list[str] = []
@@ -693,7 +704,9 @@ def extract(data: bytes, candidate: Mapping[str, Any] | None = None) -> dict[str
     if not _clean(text):
         return base
     try:
-        fields, confidence = _fields(text)
+        if require_identity and "medhunt candidate contact" in " ".join(text.casefold().split()):
+            return base
+        fields, confidence = _fields(text, header_only=require_identity)
         accepted, conflicts = _accepted(fields, confidence, candidate or {})
     except Exception:
         return base

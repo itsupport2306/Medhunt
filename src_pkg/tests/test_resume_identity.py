@@ -1,0 +1,250 @@
+"""Exercise the capture, storage, download and both ATS worker boundaries offline."""
+import base64
+import hashlib
+from io import BytesIO
+
+import pytest
+from fastapi import HTTPException
+from pypdf import PdfReader, PdfWriter
+from reportlab.pdfgen.canvas import Canvas
+
+import api
+from sourcing import (
+    ceipal_delivery, config, contact_access, healthboard_auth, nexus_delivery,
+    resume_enrichment, resume_identity, store,
+)
+
+OWNER = "recruiter-1"
+
+
+def pdf(name="Anna Reed", city="Boston, MA", company="Meridian Ridge Hospital"):
+    stream = BytesIO()
+    canvas = Canvas(stream)
+    for index, line in enumerate((name, city, "Registered Nurse", "Work Experience",
+                                  "Registered Nurse", company, "Albany, NY", "May 2020 to Present")):
+        canvas.drawString(60, 740 - index * 24, line)
+    canvas.save()
+    return stream.getvalue()
+
+
+def project(c):
+    return dict(c, contacts_trusted=True, emails=[f"user{c['id']}@example.test"],
+                phones=["(404) 555-0199"],
+                phone_contacts=[{"value": "(404) 555-0199", "kind": "mobile"}])
+
+
+@pytest.fixture
+def sent(monkeypatch):
+    store.reset()
+    calls = []
+    monkeypatch.setattr(contact_access, "project_candidate", project)
+    monkeypatch.setattr(config, "NEXUS_SYNC_ENABLED", True)
+    monkeypatch.setattr(nexus_delivery, "enabled_for", lambda user: True)
+    monkeypatch.setattr(nexus_delivery.license_discovery, "discover_with_diagnostics",
+                        lambda c: ([], {}))
+    monkeypatch.setattr(healthboard_auth, "organization_ats_configuration", lambda *a: {})
+
+    def nexus(payload, resume_pdf, *, before_write, **kwargs):
+        before_write("candidate_creation")
+        calls.append(("nexus", resume_pdf, payload["resume"]["checksum_sha256"]))
+        return {"action": "candidate_created", "nexus_candidate_id": 1234}
+
+    def halo(*, user_id, candidate):
+        assert user_id == OWNER
+        calls.append(("ceipal", base64.b64decode(candidate["resume_content_base64"]),
+                      candidate["resume_sha256"]))
+        return {"state": "uploaded_to_ceipal", "applicant_id": "1234", "resume_submitted": True}
+
+    monkeypatch.setattr(nexus_delivery.nexus_sync, "process_delivery", nexus)
+    monkeypatch.setattr(healthboard_auth, "medhunt_ceipal_candidate", halo)
+    return calls
+
+
+def candidate(destination, name="Anna Reed", source_id="a", city="Boston, MA"):
+    cid = store.add_candidate(name, city, source="indeed", source_id=source_id,
+                              notes="Employer: Meridian Ridge Hospital")
+    store.set_candidate_ats_route(cid, OWNER, destination, {
+        "nexus_classification": {"offering": "Nursing", "profession": "RN", "specialty": "ICU"},
+    })
+    return cid
+
+
+def batch(ids, destination, owner=OWNER):
+    store.enqueue_contact_lookup_jobs("batch-1", ids, requested_by=owner,
+                                     delivery_target=destination, job_source="experimental_extension",
+                                     bypass_user_limit=True)
+    for job in store.claim_contact_lookup_jobs(len(ids)):
+        store.finish_contact_lookup_job(job["id"], "succeeded", {"status": "found"})
+
+
+def rejected(cid, data, **kw):
+    with pytest.raises(HTTPException) as error:
+        api._store_resume_pdf(cid, "anna.pdf", data, OWNER, **kw)
+    assert error.value.status_code == 409
+
+
+def check_delivery(dest, cid, sent):
+    if dest == "nexus":
+        assert nexus_delivery.process_once()["status"] == "succeeded"
+    else:
+        assert ceipal_delivery.process_once()["status"] == "uploaded"
+    assert len(sent) == 1
+    target, data, digest = sent[0]
+    assert target == dest
+    assert hashlib.sha256(data).hexdigest() == digest
+    pages = PdfReader(BytesIO(data)).pages
+    assert len(pages) == 2
+    assert f"user{cid}@example.test" in pages[0].extract_text()
+    assert all("Anna Reed" in page.extract_text() for page in pages)
+    assert not any("Linda Cooper" in page.extract_text() for page in pages)
+
+
+@pytest.mark.parametrize("dest", ["nexus", "ceipal"])
+@pytest.mark.parametrize("recover", [False, True])
+def test_correct_contact_and_source_pages(sent, dest, recover):
+    cid = candidate(dest)
+    if recover:
+        wrong = candidate(dest, "Linda Cooper", "b", "Chicago, IL")
+        batch([wrong, cid], dest)
+        bad, embedded = resume_enrichment.add_contact_sheet(pdf(), project(store.get_candidate(wrong)))
+        assert embedded
+        rejected(wrong, bad)
+        assert not store.list_resumes(wrong)
+    else:
+        api._store_resume_pdf(cid, "anna.pdf", pdf(), OWNER)
+    saved, = store.eligible_resumes(cid)
+    assert api.get_resume(cid, saved["id"]).status_code == 200
+    check_delivery(dest, cid, sent)
+
+
+@pytest.mark.parametrize("dest", ["nexus", "ceipal"])
+def test_legacy_mismatch_never_downloaded_or_sent(sent, dest):
+    cid = candidate(dest, "Linda Cooper", "b", "Chicago, IL")
+    person = store.get_candidate(cid)
+    data = pdf()
+    _, parsed = resume_identity.original(data, person)
+    legacy, _ = resume_enrichment.add_contact_sheet(data, project(person))
+    old = store.attach_resume(cid, "old.pdf", legacy, extraction=parsed,
+                              queue_nexus=dest == "nexus", requested_by=OWNER)
+    assert not store.eligible_resumes(cid)
+    assert not store.nexus_delivery_summary([cid])["items"][0]["resume_saved"]
+    with pytest.raises(HTTPException) as error:
+        api.get_resume(cid, old["id"])
+    assert error.value.status_code == 409
+    if dest == "ceipal":
+        store.enqueue_ceipal_delivery(cid, old["id"], OWNER)
+        assert ceipal_delivery.process_once()["status"] == "failed"
+    else:
+        assert nexus_delivery.process_once()["status"] == "review"
+    assert not sent
+
+
+@pytest.mark.parametrize("case", ["different_recruiter", "no_history", "duplicate",
+                                  "different_city", "existing", "different_route"])
+def test_never_guess_a_replacement(sent, case):
+    wrong = candidate("nexus", "Linda Cooper", "b", "Chicago, IL")
+    dest = "ceipal" if case == "different_route" else "nexus"
+    cid = candidate(dest)
+    ids = [wrong, cid]
+    if case == "duplicate":
+        ids.append(candidate("nexus", source_id="c"))
+    batch(ids, "nexus", "another" if case == "different_recruiter" else OWNER)
+    if case == "existing":
+        store.attach_resume(cid, "prior.pdf", pdf())
+    rejected(wrong, pdf(city="Denver, CO" if case == "different_city" else "Boston, MA",
+                        company="Other Company" if case == "no_history" else "Meridian Ridge Hospital"))
+    assert sum(len(store.list_resumes(i)) for i in ids) == int(case == "existing")
+    assert not nexus_delivery.process_once() and not ceipal_delivery.process_once()
+    assert not sent
+
+
+def test_bad_capture_cannot_modify_profile_or_use_generated_page_as_proof(sent):
+    cid = candidate("ceipal")
+    person = store.get_candidate(cid)
+    profile = api.ProfileImportIn(source="indeed", name="Anna Reed", location="Boston, MA",
+                                  source_id="a", notes="Wrong notes")
+    rejected(cid, pdf("Linda Cooper"), profile=profile)
+    assert store.get_candidate(cid)["notes"] == person["notes"]
+    rejected(cid, pdf(city="Denver, CO"))
+    rejected(cid, b"%PDF-broken")
+    blank = PdfWriter()
+    blank.add_blank_page(width=612, height=792)
+    output = BytesIO()
+    blank.write(output)
+    rejected(cid, output.getvalue())
+    inner, _ = resume_enrichment.add_contact_sheet(pdf("Linda Cooper"), project(person))
+    nested, _ = resume_enrichment.add_contact_sheet(inner, project(person))
+    rejected(cid, nested)
+    assert not store.list_resumes(cid)
+    assert not store.get_ceipal_delivery(cid, OWNER)
+
+
+def test_work_city_does_not_conflict_with_home(sent):
+    cid = candidate("ceipal")
+    api._store_resume_pdf(cid, "anna.pdf", pdf(city=""), OWNER)
+    check_delivery("ceipal", cid, sent)
+
+
+def test_browser_capture_preserves_source_id_and_tenant_nexus_queue(sent, monkeypatch):
+    monkeypatch.setattr(config, "NEXUS_SYNC_ENABLED", False)
+    monkeypatch.setattr(nexus_delivery, "worker_enabled", lambda: True)
+    cid = candidate("nexus", source_id="")
+    profile = api.ProfileImportIn(source="indeed", name="Anna Reed", location="Boston, MA",
+                                  source_id="browser-123")
+    saved = api._store_resume_pdf(cid, "anna.pdf", pdf(), OWNER, profile=profile)
+    assert store.get_candidate(cid)["source_id"] == "browser-123"
+    assert store.get_nexus_delivery_for_resume(saved["id"])["status"] == "pending"
+    check_delivery("nexus", cid, sent)
+
+
+def test_wrong_profile_identifiers_and_middle_names_are_rejected(sent):
+    cid = candidate("ceipal", name="Anna Rose Reed")
+    for name, identifier in [("Anna R Reed", "wrong"), ("Anna Jane Reed", "a")]:
+        profile = api.ProfileImportIn(source="indeed", name=name, location="Boston, MA",
+                                      source_id=identifier)
+        rejected(cid, pdf("Anna Rose Reed"), profile=profile)
+    rejected(cid, pdf("Anna Jane Reed"))
+    assert not store.list_resumes(cid)
+    assert not store.get_ceipal_delivery(cid, OWNER)
+
+
+def test_replaced_object_and_changed_identity_rejected(sent):
+    cid = candidate("ceipal")
+    saved = api._store_resume_pdf(cid, "anna.pdf", pdf(), OWNER)
+    row = store.get_resume(cid, saved["id"])
+    parsed = store.get_resume_extraction(saved["id"], cid)["extraction"]
+    with pytest.raises(resume_identity.IdentityHold, match="checksum"):
+        resume_identity.verify_stored(pdf("Linda Cooper"), store.get_candidate(cid), row, parsed)
+    store.update_candidate(cid, name="Linda Cooper")
+    assert ceipal_delivery.process_once()["status"] == "failed"
+    assert not sent
+
+
+def test_two_swapped_captures_route_independently_and_retries_do_not_duplicate(sent):
+    a = candidate("ceipal")
+    b = candidate("ceipal", "Linda Cooper", "b", "Chicago, IL")
+    batch([a, b], "ceipal")
+    first = pdf("Linda Cooper", "Chicago, IL")
+    rejected(a, first)
+    rejected(b, pdf())
+    rejected(a, first)
+    for cid in (a, b):
+        saved, = store.list_resumes(cid)
+        row = store.get_resume_extraction(saved["id"], cid)
+        assert row["extraction"]["recovered_from_candidate_id"] == (b if cid == a else a)
+        assert ceipal_delivery.process_once()["status"] == "uploaded"
+    assert not ceipal_delivery.process_once()
+    assert len(sent) == 2
+    for (_, data, _), cid in zip(sent, (b, a)):
+        pages = PdfReader(BytesIO(data)).pages
+        assert f"user{cid}@example.test" in pages[0].extract_text()
+        assert store.get_candidate(cid)["name"] in pages[1].extract_text()
+
+
+def test_recovery_cannot_use_untrusted_contacts(sent, monkeypatch):
+    a = candidate("nexus")
+    b = candidate("nexus", "Linda Cooper", "b", "Chicago, IL")
+    batch([a, b], "nexus")
+    monkeypatch.setattr(contact_access, "project_candidate", lambda c: dict(c, contacts_trusted=False))
+    rejected(b, pdf())
+    assert not store.list_resumes(a) and not store.list_resumes(b)

@@ -9,7 +9,6 @@ import sys
 
 import httpx
 import pytest
-from pypdf import PdfWriter
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -35,9 +34,11 @@ def test_resume_attach_and_download_with_nexus_enabled(source, monkeypatch, tmp_
         },
     )
     output = BytesIO()
-    writer = PdfWriter()
-    writer.add_blank_page(width=612, height=792)
-    writer.write(output)
+    from reportlab.pdfgen.canvas import Canvas
+    writer = Canvas(output)
+    writer.drawString(72, 720, "Jane Example")
+    writer.drawString(72, 690, "Columbus, OH")
+    writer.save()
     pdf = output.getvalue()
     path = tmp_path / "resume.pdf"
     path.write_bytes(pdf)

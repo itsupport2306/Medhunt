@@ -164,10 +164,10 @@ def test_existing_nexus_candidate_is_reported_without_upload(monkeypatch):
 def test_delivery_summary_only_requests_classification_after_resume_and_contact(monkeypatch):
     store.reset()
     monkeypatch.setattr(config, "NEXUS_SYNC_ENABLED", True)
-    saved = store.add_candidate("Saved Resume", "Atlanta, GA", source="indeed")
+    saved = store.add_candidate("Jane Doe", "Atlanta, GA", source="indeed")
     missing = store.add_candidate("Missing Resume", "Boston, MA", source="indeed")
     no_contact = store.add_candidate("No Contact", "Chicago, IL", source="indeed")
-    store.attach_resume(saved, "saved.pdf", _resume_pdf(), queue_nexus=False)
+    api_module._store_resume_pdf(saved, "saved.pdf", _resume_pdf())
 
     summary = store.nexus_delivery_summary(
         [saved, missing, no_contact],
@@ -310,8 +310,6 @@ def test_attach_resume_checksum_lock_returns_one_row_and_one_outbox(monkeypatch)
 
 
 def test_oversized_nexus_resume_is_saved_but_not_queued(monkeypatch):
-    from pypdf import PdfWriter
-
     store.reset()
     monkeypatch.setattr(config, "NEXUS_SYNC_ENABLED", True)
     monkeypatch.setattr(config, "NEXUS_MAX_RESUME_BYTES", 10)
@@ -327,12 +325,7 @@ def test_oversized_nexus_resume_is_saved_but_not_queued(monkeypatch):
             "phones": ["(404) 555-0199"],
         },
     )
-    source = BytesIO()
-    writer = PdfWriter()
-    writer.add_blank_page(width=612, height=792)
-    writer.write(source)
-
-    result = api_module._store_resume_pdf(candidate_id, "jane.pdf", source.getvalue())
+    result = api_module._store_resume_pdf(candidate_id, "jane.pdf", _resume_pdf())
 
     assert result["nexus_sync_status"] == "skipped_resume_too_large"
     assert store.get_nexus_delivery_for_resume(result["id"]) is None
@@ -373,9 +366,8 @@ def test_existing_latest_resume_is_queued_when_trusted_contacts_arrive(monkeypat
     older = store.attach_resume(
         candidate_id, "older.pdf", b"%PDF-older", checksum_sha256="a" * 64,
     )
-    latest = store.attach_resume(
-        candidate_id, "latest.pdf", b"%PDF-latest", checksum_sha256="b" * 64,
-    )
+    pdf, parsed = api_module.resume_identity.original(_resume_pdf(), store.get_candidate(candidate_id))
+    latest = store.attach_resume(candidate_id, "latest.pdf", pdf, extraction=parsed)
     candidate = store.get_candidate(candidate_id)
     monkeypatch.setattr(
         nexus_delivery.contact_access,
@@ -403,9 +395,8 @@ def test_approved_quick_sourcer_record_queues_existing_resume(monkeypatch):
         "Jane Doe", "Atlanta, GA", source="indeed", source_id="qs-sync",
     )
     _select_classification(candidate_id)
-    latest = store.attach_resume(
-        candidate_id, "latest.pdf", b"%PDF-latest", checksum_sha256="d" * 64,
-    )
+    pdf, parsed = api_module.resume_identity.original(_resume_pdf(), store.get_candidate(candidate_id))
+    latest = store.attach_resume(candidate_id, "latest.pdf", pdf, extraction=parsed)
     store.update_candidate(
         candidate_id,
         emails=["jane@example.test"],
@@ -432,9 +423,10 @@ def test_worker_delivers_projected_contact_and_persists_link(monkeypatch):
         "Jane Doe", "Atlanta, GA", source="indeed", notes="Role: Registered Nurse",
     )
     _select_classification(candidate_id)
+    pdf = _resume_pdf()
     resume = store.attach_resume(
-        candidate_id, "jane.pdf", _resume_pdf(), queue_nexus=True,
-        checksum_sha256="b" * 64,
+        candidate_id, "jane.pdf", pdf, queue_nexus=True,
+        checksum_sha256=hashlib.sha256(pdf).hexdigest(),
     )
     candidate = store.get_candidate(candidate_id)
     projected = {

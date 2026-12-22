@@ -113,9 +113,18 @@ def test_ceipal_upload_waits_for_resume_after_contact_lookup(monkeypatch):
     assert events == ["route", "terminal"]
 
 
+def _readable_resume(name):
+    from reportlab.pdfgen.canvas import Canvas
+
+    output = BytesIO()
+    pdf = Canvas(output)
+    pdf.drawString(72, 720, name)
+    pdf.drawString(72, 690, "Registered Nurse")
+    pdf.save()
+    return output.getvalue()
+
+
 def test_ceipal_upload_runs_after_resume_is_stored(monkeypatch):
-    from pypdf import PdfWriter
-    from io import BytesIO
 
     store.reset()
     candidate_id = store.add_candidate(
@@ -124,16 +133,12 @@ def test_ceipal_upload_runs_after_resume_is_stored(monkeypatch):
     )
     store.set_candidate_ats_route(candidate_id, "recruiter-1", "ceipal")
     events = []
-    writer = PdfWriter()
-    writer.add_blank_page(width=612, height=792)
-    pdf = BytesIO()
-    writer.write(pdf)
+    pdf = _readable_resume("Jane Smith")
 
     monkeypatch.setattr(contact_access, "project_candidate", lambda _candidate: {
         "contacts_trusted": True, "emails": ["jane@example.test"],
         "phones": [], "phone_contacts": [],
     })
-    monkeypatch.setattr(api_module.resume_extraction, "extract", lambda *args: {})
     monkeypatch.setattr(api_module.resume_enrichment, "add_contact_sheet", lambda data, _candidate: (data, False))
     attach = store.attach_resume
     def attach_then_record(*args, **kwargs):
@@ -147,7 +152,7 @@ def test_ceipal_upload_runs_after_resume_is_stored(monkeypatch):
     ))
 
     result = api_module._store_resume_pdf(
-        candidate_id, "jane.pdf", pdf.getvalue(), "recruiter-1",
+        candidate_id, "jane.pdf", pdf, "recruiter-1",
     )
     assert events == ["resume_stored"]
     assert result["ceipal_sync_status"] == "queued"
@@ -207,7 +212,7 @@ def test_ceipal_worker_sends_stored_pdf_and_requires_resume_confirmation(monkeyp
     store.reset()
     candidate_id = store.add_candidate("Jane Smith", "Boston, MA", source="indeed")
     store.set_candidate_ats_route(candidate_id, "recruiter-1", "ceipal")
-    pdf = b"%PDF-1.4 test stored resume"
+    pdf = _readable_resume("Jane Smith")
     resume = store.attach_resume(candidate_id, "jane.pdf", pdf)
     monkeypatch.setattr(contact_access, "project_candidate", lambda _candidate: {
         "contacts_trusted": True, "emails": ["jane@example.test"], "phones": [],
@@ -220,16 +225,21 @@ def test_ceipal_worker_sends_stored_pdf_and_requires_resume_confirmation(monkeyp
     ))
     assert ceipal_delivery.queue_resume(candidate_id, resume["id"], "recruiter-1") == "queued"
     assert ceipal_delivery.process_once()["status"] == "uploaded"
-    assert base64.b64decode(submitted[0]["resume_content_base64"]) == pdf
+    from pypdf import PdfReader
+    submitted_pdf = base64.b64decode(submitted[0]["resume_content_base64"])
+    pages = PdfReader(BytesIO(submitted_pdf)).pages
+    assert len(pages) == 2
+    assert "jane@example.test" in pages[0].extract_text()
+    assert "Jane Smith" in pages[1].extract_text()
     assert submitted[0]["resume_filename"] == "jane.pdf"
-    assert submitted[0]["resume_sha256"] == hashlib.sha256(pdf).hexdigest()
+    assert submitted[0]["resume_sha256"] == hashlib.sha256(submitted_pdf).hexdigest()
 
 
 def test_ceipal_worker_does_not_mark_resume_uploaded_without_halo_confirmation(monkeypatch):
     store.reset()
     candidate_id = store.add_candidate("Jane Smith", "Boston, MA", source="indeed")
     store.set_candidate_ats_route(candidate_id, "recruiter-1", "ceipal")
-    resume = store.attach_resume(candidate_id, "jane.pdf", b"%PDF-1.4 test resume")
+    resume = store.attach_resume(candidate_id, "jane.pdf", _readable_resume("Jane Smith"))
     monkeypatch.setattr(contact_access, "project_candidate", lambda _candidate: {
         "contacts_trusted": True, "emails": ["jane@example.test"], "phones": [],
         "phone_contacts": [],
@@ -246,7 +256,7 @@ def test_ceipal_unknown_outcome_is_not_retried_or_requeued(monkeypatch):
     store.reset()
     candidate_id = store.add_candidate("Jane Smith", "Boston, MA", source="indeed")
     store.set_candidate_ats_route(candidate_id, "recruiter-1", "ceipal")
-    resume = store.attach_resume(candidate_id, "jane.pdf", b"%PDF-test")
+    resume = store.attach_resume(candidate_id, "jane.pdf", _readable_resume("Jane Smith"))
     monkeypatch.setattr(contact_access, "project_candidate", lambda _candidate: {
         "contacts_trusted": True, "emails": ["jane@example.test"],
         "phones": [], "phone_contacts": [],
@@ -1438,16 +1448,12 @@ def test_candidate_list_and_detail_project_only_current_trusted_contacts():
 
 
 def test_resume_storage_embeds_only_current_trusted_contacts():
-    from pypdf import PdfReader, PdfWriter
+    from pypdf import PdfReader
 
     store.reset()
-    source = BytesIO()
-    writer = PdfWriter()
-    writer.add_blank_page(width=612, height=792)
-    writer.write(source)
-    source_pdf = source.getvalue()
+    source_pdf = _readable_resume("Jane Doe")
 
-    legacy_id = store.add_candidate("Legacy Person", "Atlanta, GA", source="indeed")
+    legacy_id = store.add_candidate("Jane Doe", "Atlanta, GA", source="indeed")
     store.update_candidate(
         legacy_id, emails=["legacy@example.test"], phones=["(404) 555-0100"],
         enrich_status="success", contact_expires_at=time.time() + 3600,
@@ -3423,7 +3429,7 @@ def test_local_api_token_protects_cross_origin_api_access(monkeypatch):
     monkeypatch.setattr(config, "LOCAL_API_TOKEN", token)
     candidate_id = store.add_candidate("Token Test", "Atlanta, GA", source="indeed")
     resume = store.attach_resume(
-        candidate_id, "token-test.pdf", b"%PDF-1.4 local token test"
+        candidate_id, "token-test.pdf", _readable_resume("Token Test")
     )
     extension_origin = f"chrome-extension://{'a' * 32}"
 
@@ -3668,7 +3674,8 @@ def test_api_workflow_and_extension_cors(monkeypatch):
             assert (await client.post(f"/candidates/{imported_id}/contact-lookup")).status_code == 200
             resume_dir = Path(tempfile.mkdtemp())
             resume_path = resume_dir / "Alex-Morgan-resume.pdf"
-            resume_path.write_bytes(b"%PDF-1.4 test resume")
+            resume_path.write_bytes(_readable_resume("Alex Morgan"))
+            browser_pdf = b"leading bytes" + _readable_resume("Alex Morgan")
             original_resume_dir = config.RESUME_DOWNLOAD_DIR
             config.RESUME_DOWNLOAD_DIR = resume_dir.resolve()
             try:
@@ -3695,7 +3702,7 @@ def test_api_workflow_and_extension_cors(monkeypatch):
                 f"/candidates/{imported_id}/resume/from-browser",
                 json={
                     "content_base64": base64.b64encode(
-                        b"leading bytes%PDF-1.4 browser-captured resume"
+                        browser_pdf
                     ).decode("ascii"),
                     "filename": "browser-captured-resume.pdf",
                 },
@@ -3712,7 +3719,7 @@ def test_api_workflow_and_extension_cors(monkeypatch):
                 f"/candidates/{imported_id}/resume/from-browser",
                 json={
                     "content_base64": base64.b64encode(
-                        b"leading bytes%PDF-1.4 browser-captured resume"
+                        browser_pdf
                     ).decode("ascii"),
                     "filename": "browser-captured-resume.pdf",
                 },
@@ -4452,10 +4459,10 @@ def test_profile_resume_fingerprint_changes_with_public_credentials():
 
 def test_cloud_resume_api_stores_r2_metadata(monkeypatch):
     store.reset()
-    candidate_id = store.add_candidate("Cloud Resume", "Atlanta, GA", source="indeed")
+    candidate_id = store.add_candidate("Jane Miller", "Atlanta, GA", source="indeed")
     resume_dir = Path(tempfile.mkdtemp()).resolve()
     resume_path = resume_dir / "cloud-resume.pdf"
-    pdf = b"%PDF-1.4 cloud fixture"
+    pdf = _readable_resume("Jane Miller")
     resume_path.write_bytes(pdf)
 
     monkeypatch.setattr(config, "RESUME_DOWNLOAD_DIR", resume_dir)
@@ -4465,7 +4472,7 @@ def test_cloud_resume_api_stores_r2_metadata(monkeypatch):
         "object_key": f"resumes/{cid}/fixture-{filename}",
         "bucket": "radixsol-test-resumes",
         "public_url": "",
-        "checksum_sha256": "fixture-checksum",
+        "checksum_sha256": hashlib.sha256(data).hexdigest(),
         "etag": "fixture-etag",
     })
     monkeypatch.setattr(storage, "download_resume", lambda key: pdf)

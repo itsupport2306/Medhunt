@@ -17,6 +17,7 @@ from . import (
     nexus_sync,
     phone_policy,
     resume_enrichment,
+    resume_identity,
     source_context,
     storage,
     store,
@@ -96,6 +97,12 @@ def queue_latest_resume_if_ready(
     if not resumes:
         return None
     candidate = store.get_candidate(int(candidate_id))
+    if not candidate:
+        return None
+    if resume_identity.applies(candidate):
+        resumes = store.eligible_resumes(int(candidate_id))
+        if not resumes:
+            return None
     route = ats_routing.stored(candidate or {}, user_id)
     if route.get("destination") != "nexus":
         return None
@@ -338,6 +345,14 @@ def process_once() -> dict | None:
             return {"status": "waiting_for_classification", "delivery_id": delivery_id}
         payload = _payload(delivery, candidate, resume)
         payload["reject_existing"] = True
+        document = _resume_bytes(resume)
+        try:
+            resume_identity.verify_stored(document, candidate, resume, payload["resume_extraction"])
+        except resume_identity.IdentityHold as exc:
+            raise nexus_sync.NexusPermanentError(
+                "Resume identity requires review.", operation="payload_validation",
+                code="resume_identity_hold",
+            ) from exc
         if not nexus_sync._current_license_states(candidate):
             if str(candidate.get("source") or "").casefold() == "usnews":
                 # U.S. News profile imports already capture the profile's own
@@ -368,7 +383,7 @@ def process_once() -> dict | None:
             )
         try:
             resume_pdf, _ = resume_enrichment.refresh_contact_sheet(
-                _resume_bytes(resume), payload["candidate"],
+                document, payload["candidate"],
             )
         except resume_enrichment.ContactSheetRefreshError as exc:
             raise nexus_sync.NexusPermanentError(

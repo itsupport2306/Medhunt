@@ -31,7 +31,7 @@ from pydantic import BaseModel, Field
 
 from sourcing import (
     store, intake, ranking, outreach, config, storage,
-    resume_enrichment, contact_access,
+    resume_enrichment, resume_identity, contact_access,
     person_name, phone_policy, quick_sourcer_client,
     nexus_delivery, resume_extraction, watcher_notifications, healthboard_auth,
     profile_resume, zoom_sms,
@@ -1757,7 +1757,7 @@ def candidate(cid: int, request: Request):
     projected = _public_candidate(c, actor)
     projected["outreach"] = store.list_outreach(cid)
     projected["resumes"] = [
-        _public_resume(resume) for resume in store.list_resumes(cid)
+        _public_resume(resume) for resume in store.eligible_resumes(cid)
     ]
     return projected
 
@@ -1805,16 +1805,65 @@ def _upload_ceipal_candidate(candidate_id: int, resume_id: int, user_id: str) ->
     return ceipal_delivery.queue_resume(candidate_id, resume_id, user_id)
 
 
-def _store_resume_pdf(cid: int, filename: str, data: bytes, user_id: str = "local"):
+def _store_resume_pdf(cid: int, filename: str, data: bytes, user_id: str = "local",
+                      *, profile=None):
     candidate = store.get_candidate(cid)
     if not candidate:
         raise HTTPException(404, "candidate not found")
+    try:
+        if profile is not None:
+            _validate_resume_profile(candidate, profile)
+        if resume_identity.applies(candidate):
+            data, extraction = resume_identity.original(data, candidate)
+            problem = resume_identity.reason(candidate, extraction)
+            if problem == "name" and _recover_batch_resume(candidate, user_id, data, extraction):
+                problem = "recovered_for_batch_peer"
+            if problem:
+                # The extension binds a successful response to the requested ID.
+                # Never return the corrected file or a peer ID to that request.
+                raise resume_identity.IdentityHold(problem)
+        else:
+            extraction = resume_extraction.extract(data, candidate)
+        if profile is not None:
+            candidate = _merge_resume_profile(cid, candidate, profile, extraction)
+        return _save_checked_resume(candidate, filename, data, user_id, extraction)
+    except resume_identity.IdentityHold as exc:
+        logging.getLogger("medhunt.resume").warning(
+            "Resume withheld candidate_id=%s reason=%s", cid, exc,
+        )
+        raise HTTPException(409, "Resume identity could not be verified for this candidate.") from exc
+
+
+def _recover_batch_resume(candidate, user_id, data, extraction):
+    """Never use the requested candidate's contacts, notes or filename for a peer."""
+    cid = int(candidate["id"])
+    destination = ats_routing.stored(candidate, user_id)["destination"]
+    peers = store.resume_batch_peers(cid, user_id, destination)
+    match = resume_identity.recovery_target(peers, extraction)
+    if not match:
+        return False
+    peer, rebound = match
+    target = store.get_candidate(peer["id"])
+    if not target or any(target.get(k) != peer.get(k) for k in
+                         ("source", "source_id", "name", "location", "notes")):
+        return False
+    if ats_routing.stored(target, user_id)["destination"] != destination:
+        return False
+    rebound["recovered_from_candidate_id"] = cid
+    _save_checked_resume(target, "resume.pdf", data, user_id, rebound)
+    return True
+
+
+def _save_checked_resume(candidate, filename, data, user_id, extraction):
+    cid = int(candidate["id"])
+    recovered = "recovered_from_candidate_id" in extraction
+    problem = resume_identity.reason(candidate, extraction)
+    if problem:
+        raise resume_identity.IdentityHold(problem)
     contactable = contact_access.project_candidate(candidate)
-    # Read the original PDF before the Medhunt contact page is prepended. Text
-    # PDFs stay local and fast; only sparse/image-only pages invoke local OCR.
-    # Extraction failure is fail-open for capture and fail-closed for identity:
-    # no low-confidence value can replace captured platform data.
-    extraction = resume_extraction.extract(data, candidate)
+    if recovered and (contactable.get("contacts_trusted") is not True
+                      or not (contactable.get("phones") or contactable.get("emails"))):
+        raise resume_identity.IdentityHold("untrusted_contact")
     accepted_resume_fields = extraction.get("accepted") or {}
     contact_sheet_candidate = dict(contactable)
     if isinstance(accepted_resume_fields, dict):
@@ -1847,8 +1896,12 @@ def _store_resume_pdf(cid: int, filename: str, data: bytes, user_id: str = "loca
         else "disabled"
     )
     checksum = hashlib.sha256(data).hexdigest()
+    if resume_identity.applies(candidate):
+        extraction["verified_pdf_sha256"] = checksum
     existing = store.get_resume_by_checksum(cid, checksum)
     if existing:
+        if recovered:
+            raise resume_identity.IdentityHold("existing_resume")
         store.save_resume_extraction(existing["id"], cid, extraction)
         nexus_delivery_job = (
             store.enqueue_nexus_delivery(
@@ -1883,6 +1936,8 @@ def _store_resume_pdf(cid: int, filename: str, data: bytes, user_id: str = "loca
             queue_nexus=queue_nexus,
             requested_by=user_id,
             extraction=extraction,
+            require_empty=recovered,
+            tenant_nexus_enabled=nexus_contact_ready,
             **uploaded,
         )
     else:
@@ -1891,6 +1946,8 @@ def _store_resume_pdf(cid: int, filename: str, data: bytes, user_id: str = "loca
             queue_nexus=queue_nexus,
             requested_by=user_id,
             extraction=extraction,
+            require_empty=recovered,
+            tenant_nexus_enabled=nexus_contact_ready,
         )
     if destination == "ceipal":
         ceipal_sync_status = _upload_ceipal_candidate(cid, int(resume["id"]), user_id)
@@ -1906,20 +1963,13 @@ def _store_resume_pdf(cid: int, filename: str, data: bytes, user_id: str = "loca
     return result
 
 
-def _merge_resume_profile(cid: int, candidate: dict, profile: ProfileImportIn) -> dict:
-    """Persist the exact Indeed profile opened for this resume capture."""
+def _validate_resume_profile(candidate: dict, profile: ProfileImportIn) -> None:
     candidate_source = str(candidate.get("source") or "").strip().casefold()
     profile_source = str(profile.source or "").strip().casefold()
     if candidate_source != "indeed" or profile_source != "indeed":
         raise HTTPException(400, "Captured profile source does not match this candidate.")
 
-    stored_identity = person_name.identity_signature(str(candidate.get("name") or ""))
-    captured_identity = person_name.identity_signature(profile.name)
-    if not (
-        stored_identity.get("first")
-        and stored_identity.get("first") == captured_identity.get("first")
-        and stored_identity.get("surname") == captured_identity.get("surname")
-    ):
+    if not resume_identity.names_match(candidate.get("name"), profile.name):
         raise HTTPException(409, "Captured profile identity does not match this candidate.")
 
     stored_source_id = str(candidate.get("source_id") or "").strip().casefold()
@@ -1927,6 +1977,9 @@ def _merge_resume_profile(cid: int, candidate: dict, profile: ProfileImportIn) -
     if stored_source_id and captured_source_id and stored_source_id != captured_source_id:
         raise HTTPException(409, "Captured profile identifier does not match this candidate.")
 
+
+def _merge_resume_profile(cid: int, candidate: dict, profile: ProfileImportIn, extraction: dict) -> dict:
+    """Persist the profile only after verifying the original PDF."""
     row = _profile_row(profile)
     profile_notes = str(row.get("notes") or "")
     specialties = resume_extraction.profile_specialties(profile_notes)
@@ -1946,8 +1999,11 @@ def _merge_resume_profile(cid: int, candidate: dict, profile: ProfileImportIn) -
         updates["location"] = row["location"]
     if row.get("source_url"):
         updates["source_url"] = row["source_url"]
-    if row.get("source_id") and not stored_source_id:
+    if row.get("source_id") and not str(candidate.get("source_id") or "").strip():
         updates["source_id"] = row["source_id"]
+    problem = resume_identity.reason({**candidate, **updates}, extraction)
+    if problem:
+        raise resume_identity.IdentityHold(problem)
     store.update_candidate(cid, **updates)
     return store.get_candidate(cid) or candidate
 
@@ -2016,9 +2072,8 @@ def attach_captured_resume(cid: int, body: ResumeCaptureIn, request: Request):
     filename = Path(body.filename or "resume.pdf").name[:255] or "resume.pdf"
     if not filename.lower().endswith(".pdf"):
         filename = f"{filename}.pdf"
-    if body.profile is not None:
-        candidate = _merge_resume_profile(cid, candidate, body.profile)
-    resume = _store_resume_pdf(cid, filename, data, str(actor.get("sub") or "local"))
+    resume = _store_resume_pdf(cid, filename, data, str(actor.get("sub") or "local"),
+                               profile=body.profile)
     refreshed = contact_access.project_candidate(store.get_candidate(cid))
     return {
         "attached": True,
@@ -2046,9 +2101,17 @@ def get_resume(cid: int, resume_id: int):
             raise HTTPException(502, f"Stored resume could not be retrieved: {exc}")
     if not data:
         raise HTTPException(404, "resume file is unavailable")
-    current = contact_access.project_candidate(store.get_candidate(cid))
+    candidate = store.get_candidate(cid)
+    if not candidate:
+        raise HTTPException(404, "candidate not found")
+    current = contact_access.project_candidate(candidate)
     try:
+        if resume_identity.applies(candidate):
+            parsed = (store.get_resume_extraction(resume_id, cid) or {}).get("extraction")
+            resume_identity.verify_stored(data, candidate, resume, parsed)
         data, _ = resume_enrichment.refresh_contact_sheet(data, current)
+    except resume_identity.IdentityHold as exc:
+        raise HTTPException(409, "Resume identity requires review.") from exc
     except resume_enrichment.ContactSheetRefreshError as exc:
         raise HTTPException(409, str(exc)) from exc
     return Response(

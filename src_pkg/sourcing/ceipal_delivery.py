@@ -8,7 +8,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import config, contact_access, healthboard_auth, storage, store
+from . import config, contact_access, healthboard_auth, resume_enrichment, resume_identity, storage, store
 
 
 _STOP = threading.Event()
@@ -43,7 +43,7 @@ def queue_resume(candidate_id: int, resume_id: int, user_id: str) -> str:
     return "queued"
 
 
-def _resume_payload(candidate_id: int, resume_id: int) -> dict:
+def _resume_payload(candidate_id: int, resume_id: int, candidate: dict, projected: dict) -> dict:
     resume = store.get_resume(candidate_id, resume_id)
     if not resume:
         raise RuntimeError("Stored Ceipal resume was not found.")
@@ -52,6 +52,12 @@ def _resume_payload(candidate_id: int, resume_id: int) -> dict:
         data = storage.download_resume(str(resume.get("object_key") or ""))
     if not data.startswith(b"%PDF") or len(data) > config.RESUME_MAX_BYTES:
         raise RuntimeError("Stored Ceipal resume is unavailable or invalid.")
+    if resume_identity.applies(candidate):
+        parsed = (store.get_resume_extraction(resume_id, candidate_id) or {}).get("extraction")
+        resume_identity.verify_stored(data, candidate, resume, parsed)
+        data, _ = resume_enrichment.refresh_contact_sheet(data, projected)
+        if len(data) > config.RESUME_MAX_BYTES:
+            raise resume_identity.IdentityHold("oversize")
     filename = Path(str(resume.get("filename") or "resume.pdf")).name
     if not filename.lower().endswith(".pdf"):
         filename = f"{filename}.pdf"
@@ -96,7 +102,7 @@ def upload_candidate(candidate_id: int, user_id: str, resume_id: int | None = No
     }
     try:
         if resume_id is not None:
-            payload.update(_resume_payload(candidate_id, resume_id))
+            payload.update(_resume_payload(candidate_id, resume_id, candidate, projected))
         result = healthboard_auth.medhunt_ceipal_candidate(
             user_id=owner, candidate=payload,
         )
@@ -111,6 +117,12 @@ def upload_candidate(candidate_id: int, user_id: str, resume_id: int | None = No
         }
         store.set_candidate_ats_route(candidate_id, owner, "ceipal", eligibility)
         return "uploaded" if state == "uploaded_to_ceipal" else state
+    except (resume_identity.IdentityHold, resume_enrichment.ContactSheetRefreshError):
+        eligibility["ceipal_upload"] = {
+            "state": "failed", "error": "Resume identity requires review.", "checked": False,
+        }
+        store.set_candidate_ats_route(candidate_id, owner, "ceipal", eligibility)
+        return "failed"
     except Exception as exc:
         eligibility["ceipal_upload"] = {
             "state": "indeterminate",
@@ -141,7 +153,7 @@ def process_once() -> dict | None:
         result = upload_candidate(
             int(delivery["candidate_id"]), str(delivery["user_id"]), int(delivery["resume_id"]),
         )
-        status = result if result in {"uploaded", "already_in_ceipal"} else "indeterminate"
+        status = result if result in {"uploaded", "already_in_ceipal", "failed"} else "indeterminate"
         store.finish_ceipal_delivery(delivery_id, lease_until, status)
         return {"status": status, "delivery_id": delivery_id}
     except Exception as exc:
