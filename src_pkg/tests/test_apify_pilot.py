@@ -144,9 +144,52 @@ def test_no_match_does_not_erase_existing(pilot):
 def test_wrong_actor_or_dataset(pilot):
     with pytest.raises(adapter.LookupFailure):
         adapter._run({"data": {"actId": "otherActor", "id": "123456789"}})
-    for row in [dict(ROW, freePlanNote="free"), dict(ROW, source="other"), dict(ROW, phones="malformed")]:
-        with pytest.raises(adapter.LookupFailure):
-            adapter.parse([row], "Alice Example")
+    with pytest.raises(adapter.LookupFailure):
+        adapter.parse([dict(ROW, source="other")], "Alice Example")
+
+
+@pytest.mark.parametrize("change", [
+    {"freePlanNote": "free"}, {"phones": "nonstandard"}, {"fullName": "Alice Different"},
+    {"phones": ["short"], "phoneDetails": [], "primaryPhone": None, "emails": ["masked***@example.test"]},
+])
+def test_display_is_independent_of_contact_storage(pilot, change):
+    cid, req, _, deliveries = pilot
+    item = dict(ROW, **change)
+    result = adapter.parse([item], "Alice Example")
+    out = adapter.apply(store.get_candidate(cid), result)
+    assert out["apify_display"] == item
+    assert not out["resume_required"] and not out["phones"] and not out["emails"]
+    assert not store.get_candidate(cid)["phones"] and not deliveries
+    assert "apify_display" not in adapter.parse([], "Alice Example")
+
+
+def test_review_record_includes_inactive_and_masked_but_observes_suppression(pilot):
+    cid, req, _, _ = pilot
+    store.add_dnc("202-555-0111")
+    store.add_dnc("alice@example.test")
+    out = api.pilot_candidate(cid, req)
+    row = out["apify_display"]
+    assert row["primaryPhone"] == row["phones"][0] == row["phoneDetails"][0]["phone"] == "[Do not contact]"
+    assert row["emails"] == ["[Do not contact]", "[Do not contact]", "a***@example.test"]
+    assert row["phoneDetails"][1]["isInactive"] is True
+    assert "2025550123" in row["phones"] and "2025550123" not in out["phones"]
+    assert "apify_display" not in store.get_candidate(cid)["verification"]
+
+
+def test_mismatched_batch_visible_only_to_requesting_user(pilot, monkeypatch):
+    cid, req, _, deliveries = pilot
+    monkeypatch.setitem(ROW, "fullName", "Alice Different")
+    batch = api.ContactLookupBatchIn(run_id="pilot-review-001", candidate_ids=[cid], confirmed=True)
+    api.pilot_queue(batch, req)
+    queue._process_job(store.claim_contact_lookup_job())
+    now = store.time.time()
+    monkeypatch.setattr(store.time, "time", lambda: now + 4)
+    queue._process_job(store.claim_contact_lookup_job())
+    outcome = api.contact_lookup_queue_status(batch, req)["items"][0]["result"]
+    assert outcome["apify_display"] == ROW and outcome["apify_run_id"] == "run987654321"
+    assert not outcome["resume_required"] and not deliveries
+    req.state.user["sub"] = "another-user"
+    assert not api.contact_lookup_queue_status(batch, req)["items"]
 
 
 def test_no_second_post_after_interrupted_run(pilot):

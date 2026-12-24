@@ -101,6 +101,22 @@ def _phones(row):
     return [p for n, p in phones.items() if n not in inactive]
 
 
+def display_record(row):
+    """Keep the actor's requested fields intact, including nonstandard and inactive contacts."""
+    blocked = store.dnc_contact_keys()
+
+    def redact(value):
+        if isinstance(value, list):
+            return [redact(item) for item in value]
+        if isinstance(value, dict):
+            return {key: redact(item) for key, item in value.items()}
+        if value is not None and store.contact_key(value) in blocked:
+            return "[Do not contact]"
+        return value
+
+    return {key: redact(row[key]) for key in FIELDS.split(",") if key in row}
+
+
 def parse(rows, name):
     if not isinstance(rows, list) or len(rows) > 1:
         raise LookupFailure("Unexpected Apify dataset.")
@@ -111,11 +127,16 @@ def parse(rows, name):
     row = rows[0]
     if not isinstance(row, dict) or str(row.get("source") or "truepeoplesearch").lower() != "truepeoplesearch":
         raise LookupFailure("Unexpected Apify profile source.")
-    if row.get("freePlanNote"):
-        raise LookupFailure("Apify returned a limited profile. Check the paid account.")
-    if any(row.get(k) is not None and not isinstance(row[k], list) for k in ("phones", "phoneDetails", "emails")):
-        raise LookupFailure("Unexpected Apify contact format.")
+    # Display is independent of the existing automatic candidate update rules.
+    result["apify_display"] = display_record(row)
     reported = _text(row.get("fullName")) or " ".join(_text(row.get(k)) for k in ("givenName", "familyName")).strip()
+    result["name"] = reported
+    if row.get("freePlanNote"):
+        result["error"] = "Apify returned a limited profile."
+        return result
+    if any(row.get(k) is not None and not isinstance(row[k], list) for k in ("phones", "phoneDetails", "emails")):
+        result["error"] = "Unrecognized contact format. Review the original fields."
+        return result
     if not resume_identity.names_match(name, reported):
         result["error"] = "Apify returned a different name. No contacts saved."
         return result
@@ -159,14 +180,17 @@ def find(name, location):
 
 def apply(candidate, result):
     # Never clear a production record because a pilot search missed or failed.
+    display = {"source": SOURCE, "apify_run_id": result.get("apify_run_id")}
+    if "apify_display" in result:
+        display["apify_display"] = result["apify_display"]
     if result["status"] != "found":
-        return records.public_lookup_result(result)
+        return {**records.public_lookup_result(result), **display}
     cid = int(candidate["id"])
     current = store.get_candidate(cid)
     if not current or not resume_identity.names_match(current.get("name"), result["name"]):
         raise LookupFailure("The candidate changed during lookup. No contacts saved.")
     public = records.apply_to_candidate(cid, result, provider=SOURCE)
-    return {**public, "source": SOURCE, "apify_run_id": result["apify_run_id"]}
+    return {**public, **display}
 
 
 def advance(job, candidate):
