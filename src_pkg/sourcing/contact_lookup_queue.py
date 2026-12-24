@@ -8,7 +8,7 @@ import threading
 import time
 
 from . import (
-    ats_routing, config, healthboard_auth, nexus_delivery,
+    apify_lookup, ats_routing, config, healthboard_auth, nexus_delivery,
     quick_sourcer_client, store,
 )
 
@@ -131,9 +131,10 @@ def _terminal(job: dict, status: str, result: dict) -> dict:
             store.set_candidate_ats_route(candidate_id, user_id, "nexus", eligibility)
     run_id = str(job.get("run_id") or "")
     public_status = str(result.get("status") or status)
+    provider = apify_lookup.SOURCE if job.get("job_source") == apify_lookup.JOB else "quick_sourcer"
     store.record_enrichment_event(
         user_id or "local", candidate_id, public_status,
-        provider="quick_sourcer", run_id=run_id,
+        provider=provider, run_id=run_id,
     )
     try:
         candidate = store.get_candidate(candidate_id) or {}
@@ -144,7 +145,8 @@ def _terminal(job: dict, status: str, result: dict) -> dict:
                 event_id=hashlib.sha256(identity.encode()).hexdigest()[:32],
                 candidate_id=candidate_id,
                 status=public_status,
-                source=str(candidate.get("source") or "quick_sourcer"),
+                source=str(candidate.get("source") or provider),
+                **({"provider": provider} if provider != "quick_sourcer" else {}),
                 run_id=run_id,
             )
     except Exception as exc:
@@ -203,7 +205,11 @@ def _process_job(job: dict) -> dict:
     if store.contact_lookup_paused(str(job.get("requested_by") or "")):
         store.defer_contact_lookup_job(int(job["id"]))
         return {"status": "paused", "job_id": int(job["id"])}
-    if str(job.get("job_source") or "") == "experimental_extension":
+    pilot = job.get("job_source") == apify_lookup.JOB
+    if pilot:
+        if not apify_lookup.configured():
+            return _retry(job, "Apify test is disabled.")
+    elif str(job.get("job_source") or "") == "experimental_extension":
         if not (config.QUICK_SOURCER_JOBS_BASE_URL and config.QUICK_SOURCER_JOBS_API_KEY):
             return _retry(job, "experimental_hub_unconfigured")
     elif not quick_sourcer_client.configured():
@@ -223,7 +229,14 @@ def _process_job(job: dict) -> dict:
                 candidate_id=candidate_id, status="processing", result={},
                 attempts=int(job.get("attempts") or 0),
             )
-        if _use_experimental_jobs(job):
+        if pilot:
+            try:
+                result = apify_lookup.advance(job, candidate)
+            except apify_lookup.LookupFailure as exc:
+                return _retry(job, str(exc))
+            if result is None:
+                return {"status": "pending", "job_id": int(job["id"])}
+        elif _use_experimental_jobs(job):
             result = _experimental_job(job, candidate)
             if result is None:
                 return {"status": "pending", "job_id": int(job["id"])}

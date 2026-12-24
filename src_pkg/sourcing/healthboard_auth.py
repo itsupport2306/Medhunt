@@ -105,7 +105,8 @@ def report_enrichment(token: str, *, event_id: str, candidate_id: int,
 
 
 def report_enrichment_service(*, user_id: str, event_id: str, candidate_id: int,
-                              status: str, source: str = "", run_id: str = "") -> bool:
+                              status: str, source: str = "", run_id: str = "",
+                              provider: str = "quick_sourcer") -> bool:
     token = config.MEDHUNT_HEALTHBOARD_SERVICE_TOKEN
     if not enabled() or not token or not user_id:
         return False
@@ -116,7 +117,7 @@ def report_enrichment_service(*, user_id: str, event_id: str, candidate_id: int,
         json={
             "user_id": str(user_id), "event_id": str(event_id),
             "candidate_id": str(candidate_id), "status": str(status),
-            "source": str(source), "provider": "quick_sourcer",
+            "source": str(source), "provider": provider,
             "run_id": str(run_id),
         },
         timeout=config.HEALTHBOARD_AUTH_TIMEOUT,

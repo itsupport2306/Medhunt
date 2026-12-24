@@ -32,7 +32,7 @@ from pydantic import BaseModel, Field
 from sourcing import (
     store, intake, ranking, outreach, config, storage,
     resume_enrichment, resume_identity, contact_access,
-    person_name, phone_policy, quick_sourcer_client,
+    person_name, phone_policy, quick_sourcer_client, apify_lookup,
     nexus_delivery, resume_extraction, watcher_notifications, healthboard_auth,
     profile_resume, zoom_sms,
     contact_lookup_queue, ats_routing, ceipal_delivery, nexus_taxonomy, nexus_sync, memory_monitor,
@@ -65,7 +65,7 @@ async def lifespan(_app: FastAPI):
         nexus_delivery.stop()
 
 
-APP_VERSION = "3.37.18"
+APP_VERSION = "3.37.19"
 
 app = FastAPI(
     title="Medhunt Sourcing Assistant",
@@ -512,7 +512,7 @@ def _public_candidate(candidate: dict | None, actor: dict | None = None) -> dict
     )
     public = {key: projected.get(key) for key in allowed if key in projected}
     public["records_available"] = bool(
-        str(projected.get("contact_source") or "") == "quick_sourcer"
+        str(projected.get("contact_source") or "") in ("quick_sourcer", apify_lookup.SOURCE)
     )
     public["ats_destination"] = ats.get("destination") or "nexus"
     # Keep fields for older extension builds, but no longer expose external ATS
@@ -855,6 +855,7 @@ def health():
         "status": "ok",
         "service": "medhunt-api",
         "version": APP_VERSION,
+        "pilot_ready": bool(healthboard_auth.enabled() and apify_lookup.configured()),
         # Browser-facing capability flags remain vendor-neutral. Endpoints,
         # credentials, and orchestration names stay inside the backend.
         "records_lookup": {
@@ -1029,6 +1030,68 @@ def ceipal_delivery_summary(body: NexusDeliverySummaryIn, request: Request):
 @app.post("/contact-lookup/queue")
 def enqueue_contact_lookups(body: ContactLookupBatchIn, request: Request):
     return _enqueue_contact_lookups(body, request, job_source="extension")
+
+
+def _require_pilot(request: Request):
+    actor = _request_user(request)
+    if (not healthboard_auth.enabled() or not getattr(request.state, "healthboard_extension_token", "")
+            or not actor.get("sub") or str(actor.get("email") or "").strip().casefold() not in apify_lookup.TESTERS):
+        raise HTTPException(403, "This account is not enabled for the lookup pilot.")
+    if not apify_lookup.configured():
+        raise HTTPException(503, "The lookup pilot is not configured.")
+    return actor
+
+
+@app.get("/pilot/ready")
+def pilot_ready(request: Request):
+    _require_pilot(request)
+    return {"enabled": True}
+
+
+@app.post("/pilot/contact-lookup/queue")
+def pilot_queue(body: ContactLookupBatchIn, request: Request):
+    _require_pilot(request)
+    return _enqueue_contact_lookups(body, request, job_source=apify_lookup.JOB)
+
+
+@app.post("/pilot/records/find")
+def pilot_records(body: QuickSourcerFindIn, request: Request):
+    _require_pilot(request)
+    name = person_name.normalize_person_name(body.name) or body.name.strip()
+    location = body.location.strip()
+    if body.candidate_id:
+        candidate = store.get_candidate(body.candidate_id)
+        if not candidate:
+            raise HTTPException(404, "Candidate not found.")
+        location = location or str(candidate.get("location") or "")
+    try:
+        result = apify_lookup.find(name, location)
+    except apify_lookup.LookupFailure as exc:
+        raise HTTPException(502, str(exc)) from None
+    public = quick_sourcer_client.public_lookup_result(result)
+    result["emails"] = public["emails"]
+    result["phones"] = [p for p in result["phones"] if p["value"] in public["phones"]]
+    return {**result, "candidate_id": body.candidate_id, "searched": {"name": name, "location": location}}
+
+
+@app.post("/pilot/candidates/{cid}/contact-lookup")
+def pilot_candidate(cid: int, request: Request):
+    actor = _require_pilot(request)
+    user_id = str(actor["sub"])
+    if store.contact_lookup_paused(user_id):
+        raise HTTPException(409, "Resume your contact lookups before searching.")
+    candidate = store.get_candidate(cid)
+    if not candidate:
+        raise HTTPException(404, "Candidate not found.")
+    try:
+        result = apify_lookup.apply(candidate, apify_lookup.find(candidate["name"], candidate.get("location")))
+    except apify_lookup.LookupFailure as exc:
+        raise HTTPException(502, str(exc)) from None
+    result = _route_enriched_lookup(cid, result, actor)
+    _record_enrichment(request, cid, result["status"], provider=apify_lookup.SOURCE)
+    if result["status"] == "found" and result.get("ats_destination") == "nexus":
+        nexus_delivery.queue_latest_resume_if_ready(cid, user_id)
+    return result
 
 
 @app.post("/contact-lookup/queue/experimental")

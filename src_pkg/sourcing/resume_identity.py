@@ -27,7 +27,7 @@ def names_match(left, right):
 def api_name(candidate):
     """None means no Quick Sourcer match yet. An unnamed hit cannot verify contacts."""
     verification = candidate.get("verification") or {}
-    if not isinstance(verification, dict) or verification.get("source") != "quick_sourcer":
+    if not isinstance(verification, dict) or verification.get("source") not in ("quick_sourcer", "apify_truepeoplesearch"):
         return None
     record = verification.get("record") or {}
     if not record and verification.get("identity_status") == "unverified":

@@ -49,7 +49,7 @@ def _public_record_projection(
         "addresses": list(allowed.get("addresses") or []),
         # The administrator controls whether the feed is trusted for ATS sync.
         "contacts_trusted": bool(config.QUICK_SOURCER_TRUSTED_FOR_SYNC),
-        "contact_source": "quick_sourcer",
+        "contact_source": source["verification"]["source"],
     })
     return projected
 
@@ -65,7 +65,7 @@ def project_candidate(candidate: dict | None, *, blocked_contact_keys=None) -> d
         "addresses": [],
         "contacts_trusted": False,
     }
-    if str((source.get("verification") or {}).get("source") or "") == "quick_sourcer":
+    if str((source.get("verification") or {}).get("source") or "") in ("quick_sourcer", "apify_truepeoplesearch"):
         return _public_record_projection(
             source, projected, blocked_contact_keys=blocked_contact_keys,
         )

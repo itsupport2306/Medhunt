@@ -542,7 +542,7 @@ def cached_candidate_lookup(candidate_id: int, candidate: dict, *, experimental_
         cached = _cached(_experimental_key(name, location))
         return apply_to_candidate(candidate_id, cached) if cached else None
     verification = candidate.get("verification") or {}
-    if verification.get("source") != CONTACT_SOURCE:
+    if verification.get("source") not in (CONTACT_SOURCE, "apify_truepeoplesearch"):
         saved = contact_access.project_candidate(candidate)
         if saved.get("contacts_trusted") and (saved.get("emails") or saved.get("phones")):
             return {
@@ -668,20 +668,20 @@ def _stored_record(result: dict) -> dict:
     }
 
 
-def apply_to_candidate(candidate_id: int, result: dict) -> dict:
-    """Persist one Quick Sourcer record against a stored candidate."""
+def apply_to_candidate(candidate_id: int, result: dict, *, provider: str = CONTACT_SOURCE) -> dict:
+    """Persist one provider record against a stored candidate."""
     public = public_lookup_result(result)
     found = result.get("status") == "found"
     has_usable_contact = bool(public["emails"] or public["phones"])
     now = time.time()
     expires = now + max(3600, config.QUICK_SOURCER_CACHE_TTL_SECONDS or 0)
     verification = {
-        "source": CONTACT_SOURCE,
+        "source": provider,
         "identity_status": "provider_found" if found else "unverified",
         "checked_at": now,
         "record": _stored_record(result) if result.get("status") == "found" else {},
         "evidence": {
-            "contact_source": CONTACT_SOURCE,
+            "contact_source": provider,
             "source_site": result.get("source") or "",
             "external_id": result.get("external_id"),
             "lookup_status": result.get("status"),
@@ -696,7 +696,7 @@ def apply_to_candidate(candidate_id: int, result: dict) -> dict:
         enrich_status="success" if found else (
             "error" if public["status"] == "failed" else "no_match"
         ),
-        identity_provider=CONTACT_SOURCE,
+        identity_provider=provider,
         verification=verification,
         contact_verified_at=now if has_usable_contact else 0,
         contact_expires_at=expires if has_usable_contact else 0,
