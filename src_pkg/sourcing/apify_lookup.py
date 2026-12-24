@@ -11,7 +11,12 @@ from . import person_name, quick_sourcer_client as records, resume_identity, sto
 from .outbound_tls import verified_context
 
 ACTOR = "VmfhYQ9tW4ijMWpuN"
-TESTERS = frozenset({"lucky@radixsol.com", "kirti.s@radixsol.com"})
+TESTERS = frozenset({
+    "lucky@radixsol.com",
+    "kirti.s@radixsol.com",
+    "radhekrishn1701@gmail.com",
+    "shiwani.j@radixsol.com",
+})
 SOURCE = "apify_truepeoplesearch"
 JOB = "apify_extension"
 FIELDS = "source,fullName,givenName,familyName,primaryPhone,phones,phoneDetails,emails,currentAddress,recordFetchedAt,scrapedAt,freePlanNote"
