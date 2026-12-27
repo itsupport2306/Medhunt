@@ -1,0 +1,220 @@
+"""Production extension regression tests. All network and delivery calls are fakes."""
+import time
+from types import SimpleNamespace
+
+import httpx
+import pytest
+
+import api
+from sourcing import (apify_lookup, config, contact_lookup_queue as queue, healthboard_auth,
+                      nexus_delivery, production_lookup as prod, store, contact_access)
+
+
+@pytest.fixture
+def service(monkeypatch):
+    monkeypatch.setenv("APIFY_TEST_TOKEN", "fake-apify-key")
+    monkeypatch.delenv("MEDHUNT_APIFY_PRIMARY", raising=False)
+    monkeypatch.setattr(healthboard_auth, "enabled", lambda: True)
+    monkeypatch.setattr(healthboard_auth, "medhunt_contact_lookup_limit", lambda uid: 10)
+    monkeypatch.setattr(healthboard_auth, "report_enrichment", lambda *args, **kwargs: True)
+    monkeypatch.setattr(healthboard_auth, "report_enrichment_service", lambda **kwargs: True)
+    monkeypatch.setattr(config, "QUICK_SOURCER_JOBS_BASE_URL", "https://experimental.test")
+    monkeypatch.setattr(config, "QUICK_SOURCER_JOBS_API_KEY", "fake-experimental-key")
+    monkeypatch.setattr(config, "QUICK_SOURCER_BASE_URL", "https://old.test")
+    monkeypatch.setattr(config, "QUICK_SOURCER_API_KEY", "unused")
+    monkeypatch.setattr(config, "QUICK_SOURCER_TRUSTED_FOR_SYNC", True)
+    monkeypatch.setattr(queue, "notify_submission", lambda: None)
+    store.reset()
+    cid = store.add_candidate("Alex Example", "Boston, MA", source="indeed", source_id="prod_test")
+    s = SimpleNamespace(
+        cid=cid, hits=[], deliveries=[], apify_status="SUCCEEDED", hub_status="completed",
+        apify_code=201, hub_code=202, poll_error=False,
+        primary=[{"fullName": "Alex Example", "phones": ["2025550111"], "emails": ["a@example.test"]}],
+        fallback={"found": True, "name": "Alex Example", "phone": "2025550122", "source": "usphonebook"},
+        request=SimpleNamespace(state=SimpleNamespace(
+            user={"sub": "user", "email": "regular@example.test"}, healthboard_extension_token="signed")),
+        batch=api.ContactLookupBatchIn(run_id="unique-prod-run", candidate_ids=[cid], confirmed=True),
+    )
+    monkeypatch.setattr(nexus_delivery, "queue_latest_resume_if_ready", lambda *args: s.deliveries.append(args))
+
+    def http(method, url, **opts):
+        req = httpx.Request(method, url)
+        assert "fake-" not in url
+        def response(body, code=200):
+            return httpx.Response(code, json=body, request=req)
+        if url.startswith(apify_lookup.ROOT):
+            assert opts["headers"]["Authorization"] == "Bearer fake-apify-key"
+            run = {"id": "testApifyRun", "actId": apify_lookup.ACTOR}
+            if method == "POST":
+                assert opts["json"]["names"] == ["Alex Example, Boston, MA"]
+                assert "maxTotalChargeUsd=0.05" in url and opts["json"]["maxItems"] == 1
+                s.hits.append("apify")
+                return response({"data": run}, s.apify_code)
+            if "actor-runs" in url:
+                s.hits.append("poll")
+                return response({"data": dict(run, status=s.apify_status, defaultDatasetId="testdataset")})
+            assert "datasets/testdataset/items" in url
+            s.hits.append("items")
+            return response(s.primary)
+        if not url.startswith("https://experimental.test/"):
+            pytest.fail("Unexpected request outside the two test providers")
+        assert opts["headers"]["X-API-Key"] == "fake-experimental-key"
+        assert "Authorization" not in opts["headers"]
+        if url.endswith("/find"):
+            s.hits.append("direct")
+            return response(s.fallback, 200 if s.hub_code == 202 else s.hub_code)
+        if url.endswith("/jobs"):
+            s.hits.append("hub")
+            return response({"job_id": "hub1"}, s.hub_code)
+        assert url.endswith("/jobs/hub1")
+        s.hits.append("hub_poll")
+        if s.poll_error:
+            raise httpx.TimeoutException("timeout")
+        return response({"status": s.hub_status, "result": s.fallback})
+
+    monkeypatch.setattr(httpx, "request", http)
+    original = time.time
+    clock = [original()]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+
+    def tick(seconds=6):
+        clock[0] += seconds
+        job = store.claim_contact_lookup_job()
+        assert job and job["job_source"] == prod.JOB
+        return queue._process_job(job)["status"]
+    s.tick = tick
+    s.read = lambda: api.contact_lookup_queue_status(s.batch, s.request)["items"][0]["result"]
+    return s
+
+
+@pytest.mark.parametrize("submit", [api.enqueue_experimental_contact_lookups, api.enqueue_contact_lookups])
+def test_production_routes_are_primary_first(service, submit):
+    s = service
+    assert api.health()["primary_active"] and api.health()["fallback_configured"]
+    with pytest.raises(api.HTTPException):
+        api.pilot_ready(s.request)
+    submit(s.batch, s.request)
+    submit(s.batch, s.request)
+    assert s.tick() == "pending"
+    s.apify_status = "RUNNING"
+    assert s.tick() == "pending"
+    s.apify_status = "SUCCEEDED"
+    assert s.tick() == "succeeded"
+    assert s.hits == ["apify", "poll", "poll", "items"]
+    assert s.read()["phones"] == ["2025550111"]
+    assert "apify_display" not in s.read()
+    assert s.read()["lookup_provider"] == apify_lookup.SOURCE
+    assert s.deliveries == [(s.cid, "user")]
+    assert not store.claim_contact_lookup_job()
+
+
+@pytest.mark.parametrize("scenario", ["no_record", "different_name", "limited", "empty", "dnc",
+                                      "credit", "throttle", "failed", "timeout", "invalid"])
+def test_hub_fallback_once(service, scenario):
+    s = service
+    if scenario == "no_record":
+        s.primary = []
+    if scenario == "different_name":
+        s.primary[0]["fullName"] = "Alex Different"
+    if scenario == "limited":
+        s.primary[0]["freePlanNote"] = "summary"
+    if scenario == "empty":
+        s.primary = [{"fullName": "Alex Example"}]
+    if scenario == "invalid":
+        s.primary = {"bad": "data"}
+    if scenario == "dnc":
+        store.add_dnc("2025550111")
+        store.add_dnc("a@example.test")
+    if scenario in ("credit", "throttle"):
+        s.apify_code = 402 if scenario == "credit" else 429
+    if scenario == "failed":
+        s.apify_status = "FAILED"
+    api.enqueue_experimental_contact_lookups(s.batch, s.request)
+    assert s.tick() == "pending"
+    if "hub" not in s.hits:
+        assert s.tick(130 if scenario == "timeout" else 6) == "pending"
+    assert s.hits[-1] == "hub" and not s.deliveries
+    s.hub_status = "running"
+    assert s.tick() == "pending"
+    s.poll_error = True
+    assert s.tick() == "pending"
+    s.poll_error = False
+    s.hub_status = "completed"
+    assert s.tick() == "succeeded"
+    assert s.hits[0] == "apify" and s.hits.count("apify") == s.hits.count("hub") == 1
+    public = s.read()
+    assert public["phones"] == ["2025550122"] and not public["emails"]
+    assert public["lookup_provider"] == prod.HUB and public["fallback_reason"]
+    assert public["upstream_job_id"] == "hub1" and public["source"] == "usphonebook"
+    assert store.get_candidate(s.cid)["phones"] == ["2025550122"]
+    assert s.deliveries == [(s.cid, "user")]
+
+
+@pytest.mark.parametrize("mode", ["failed", "missing", "empty", "different_name", "deadline", "busy"])
+def test_failed_pair_preserves_existing_candidate(service, monkeypatch, mode):
+    s = service
+    store.update_candidate(s.cid, phones=["2025550199"])
+    s.primary = []
+    if mode == "missing":
+        monkeypatch.setattr(config, "QUICK_SOURCER_JOBS_API_KEY", "")
+    if mode == "failed":
+        s.hub_status = "failed"
+    if mode == "empty":
+        s.fallback = {"found": False}
+    if mode == "different_name":
+        s.fallback["name"] = "Someone Else"
+    if mode == "busy":
+        s.hub_code = 503
+    api.enqueue_experimental_contact_lookups(s.batch, s.request)
+    s.tick()
+    terminal = s.tick()
+    if terminal == "pending":
+        terminal = s.tick(305 if mode == "deadline" else 6)
+    assert terminal == ("not_found" if mode in ("empty", "different_name") else "failed")
+    assert s.hits.count("hub") <= 1 and not s.deliveries
+    assert store.get_candidate(s.cid)["phones"] == ["2025550199"]
+    assert not store.claim_contact_lookup_job()
+
+
+@pytest.mark.parametrize("path", ["candidate", "records", "batch"])
+@pytest.mark.parametrize("primary", [True, False])
+def test_sync_routes(service, path, primary):
+    s = service
+    if not primary:
+        s.primary = []
+    if path == "records":
+        result = api.records_find(api.QuickSourcerFindIn(name="Alex Example", location="Boston, MA"))
+        assert not store.get_candidate(s.cid)["phones"]
+    elif path == "candidate":
+        result = api.enrich_one(s.cid, s.request)
+    else:
+        result = api.contact_lookup_batch(s.batch, s.request)["results"][str(s.cid)]
+    assert result["status"] == "found"
+    assert "apify_display" not in result
+    assert result["lookup_provider"] == (apify_lookup.SOURCE if primary else prod.HUB)
+    assert s.hits == ["apify", "poll", "items"] + ([] if primary else ["direct"])
+
+
+def test_no_repeat_after_crash_and_rollback(service, monkeypatch):
+    s = service
+    api.enqueue_experimental_contact_lookups(s.batch, s.request)
+    assert store.claim_contact_lookup_job()
+    assert s.tick(250) == "pending"
+    assert s.hits == ["hub"]
+    assert s.tick() == "succeeded"
+    monkeypatch.setenv("MEDHUNT_APIFY_PRIMARY", "0")
+    assert not api.health()["primary_active"]
+    s.batch.run_id = "after-rollback"
+    api.enqueue_experimental_contact_lookups(s.batch, s.request)
+    assert store.claim_contact_lookup_job()["job_source"] == "experimental_extension"
+
+
+def test_ceipal_preserved_with_phone_only(service):
+    s = service
+    s.request.state.user["delivery_targets"] = {"ceipal": True}
+    s.primary[0]["emails"] = []
+    api.enqueue_experimental_contact_lookups(s.batch, s.request)
+    assert s.tick() == "pending" and s.tick() == "succeeded"
+    assert s.read()["ats_destination"] == "ceipal" and s.read()["resume_required"]
+    assert contact_access.project_candidate(store.get_candidate(s.cid))["contacts_trusted"]
+    assert not s.deliveries and "hub" not in s.hits

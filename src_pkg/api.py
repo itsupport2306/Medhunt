@@ -32,7 +32,7 @@ from pydantic import BaseModel, Field
 from sourcing import (
     store, intake, ranking, outreach, config, storage,
     resume_enrichment, resume_identity, contact_access,
-    person_name, phone_policy, quick_sourcer_client, apify_lookup,
+    person_name, phone_policy, quick_sourcer_client, apify_lookup, production_lookup,
     nexus_delivery, resume_extraction, watcher_notifications, healthboard_auth,
     profile_resume, zoom_sms,
     contact_lookup_queue, ats_routing, ceipal_delivery, nexus_taxonomy, nexus_sync, memory_monitor,
@@ -65,7 +65,7 @@ async def lifespan(_app: FastAPI):
         nexus_delivery.stop()
 
 
-APP_VERSION = "3.37.21"
+APP_VERSION = "3.37.22"
 
 app = FastAPI(
     title="Medhunt Sourcing Assistant",
@@ -578,7 +578,9 @@ def _diagnostic_lookup_item(job: dict) -> dict:
         "created": created,
         "updated": updated,
         "elapsed_seconds": max(0, int((time.time() if active else updated) - created)),
-        "source": str(body.get("source") or result.get("source") or ""),
+        "source": str(body.get("source") or result.get("source") or result.get("lookup_provider") or ""),
+        "lookup_provider": str(result.get("lookup_provider") or ""),
+        "fallback_reason": str(result.get("fallback_reason") or ""),
         "hub_job_id": str(result.get("upstream_job_id") or ""),
         "hub_status": str(result.get("upstream_status") or ""),
         "hub_attempts": result.get("hub_attempts"),
@@ -612,7 +614,8 @@ def _public_diagnostic_lookup_item(job: dict) -> dict:
         "attempts": item["attempts"],
         "created": item["created"],
         "elapsed_seconds": item["elapsed_seconds"],
-        "source": source if source in {"usphonebook", "searchpeoplefree", "familytreenow", "truepeoplesearch"} else "",
+        "source": source if source in {"usphonebook", "searchpeoplefree", "familytreenow", "truepeoplesearch",
+                                       apify_lookup.SOURCE, production_lookup.HUB} else "",
         "hub_job_id": item["hub_job_id"][:8] if re.fullmatch(r"[0-9a-fA-F-]{36}", item["hub_job_id"]) else "",
         "hub_status": item["hub_status"] if item["hub_status"] in {"queued", "running", "completed", "failed"} else "",
         "error": safe_error,
@@ -856,10 +859,12 @@ def health():
         "service": "medhunt-api",
         "version": APP_VERSION,
         "pilot_ready": bool(healthboard_auth.enabled() and apify_lookup.configured()),
+        "primary_active": production_lookup.enabled(),
+        "fallback_configured": production_lookup.fallback_ready(),
         # Browser-facing capability flags remain vendor-neutral. Endpoints,
         # credentials, and orchestration names stay inside the backend.
         "records_lookup": {
-            "enabled": bool(record_status.get("enabled")),
+            "enabled": production_lookup.enabled() or bool(record_status.get("enabled")),
             "typical_seconds": list(record_status.get("typical_seconds") or []),
         },
         "lookup_behavior": (
@@ -1101,6 +1106,8 @@ def enqueue_experimental_contact_lookups(body: ContactLookupBatchIn, request: Re
 
 def _enqueue_contact_lookups(body: ContactLookupBatchIn, request: Request, *, job_source: str):
     actor = _request_user(request)
+    if job_source in {"extension", "experimental_extension"} and production_lookup.enabled():
+        job_source = production_lookup.JOB
     if job_source == "experimental_extension" and not (
         config.QUICK_SOURCER_JOBS_BASE_URL and config.QUICK_SOURCER_JOBS_API_KEY
     ):
@@ -1217,9 +1224,10 @@ def _public_contact_lookup_job(item: dict) -> dict:
     ).hexdigest()[:12].upper()
     result = dict(item.get("result") or {})
     result.pop("api_response", None)
-    if str(item.get("job_source") or "") == "experimental_extension":
+    if item.get("job_source") in ("experimental_extension", production_lookup.JOB):
         result["debug"] = {
-            "route": "experimental_hub",
+            "route": (result.get("lookup_provider") or apify_lookup.SOURCE
+                      if item.get("job_source") == production_lookup.JOB else "experimental_hub"),
             "run_id": str(item.get("run_id") or "")[:64],
             "medhunt_created_at": item.get("created"),
             "medhunt_updated_at": item.get("updated"),
@@ -2242,15 +2250,16 @@ def enrich_one(cid: int, request: Request = None):
     candidate = store.get_candidate(cid)
     if not candidate:
         raise HTTPException(404, "candidate not found")
-    result = quick_sourcer_client.lookup_candidate(cid)
+    primary = production_lookup.enabled()
+    result = production_lookup.lookup(candidate) if primary else quick_sourcer_client.lookup_candidate(cid)
     result = _route_enriched_lookup(cid, result, actor)
     _record_enrichment(
         request, cid,
         result.get("status") or result.get("enrich_status") or "unknown",
-        provider="quick_sourcer",
+        provider=result.get("lookup_provider") or "quick_sourcer",
     )
     if (
-        result.get("status") != "blocked"
+        (result.get("status") == "found" if primary else result.get("status") != "blocked")
         and result.get("ats_destination", "nexus") == "nexus"
     ):
         nexus_delivery.queue_latest_resume_if_ready(cid, str(actor.get("sub") or "local"))
@@ -2441,7 +2450,7 @@ def _annotate_hometown_match(candidate_id: int, result: dict, hometown: str) -> 
 
 
 def _quick_sourcer_lookup_batch(body: ContactLookupBatchIn, actor: dict) -> dict:
-    """Look each selected candidate up through Quick Sourcer, one at a time.
+    """Look each selected candidate up through the configured production route.
 
     The external API drives a real browser per person, so these cannot be
     parallelised; the side panel therefore sends small chunks and shows
@@ -2461,7 +2470,8 @@ def _quick_sourcer_lookup_batch(body: ContactLookupBatchIn, actor: dict) -> dict
             }
             continue
         try:
-            lookup = quick_sourcer_client.lookup_candidate(candidate_id)
+            lookup = (production_lookup.lookup(candidate) if production_lookup.enabled()
+                      else quick_sourcer_client.lookup_candidate(candidate_id))
             lookup = _route_enriched_lookup(candidate_id, lookup, actor)
             results[str(candidate_id)] = lookup
         except Exception as exc:
@@ -2517,7 +2527,7 @@ def contact_lookup_batch(body: ContactLookupBatchIn, request: Request = None):
     for candidate_id, item in (result.get("results") or {}).items():
         _record_enrichment(
             request, int(candidate_id), item.get("status") or "unknown",
-            provider="quick_sourcer", run_id=body.run_id,
+            provider=item.get("lookup_provider") or "quick_sourcer", run_id=body.run_id,
         )
     return result
 
@@ -2892,7 +2902,7 @@ def approve(oid: int):
 def records_status():
     status = quick_sourcer_client.status()
     return {
-        "enabled": bool(status.get("enabled")),
+        "enabled": production_lookup.enabled() or bool(status.get("enabled")),
         "typical_seconds": list(status.get("typical_seconds") or []),
     }
 
@@ -3029,9 +3039,12 @@ def records_find(body: QuickSourcerFindIn):
         if not candidate:
             raise HTTPException(404, "candidate not found")
         location = location or str(candidate.get("location") or "")
-    result = quick_sourcer_client.find(
-        name, location, candidate_id=candidate_id, refresh=body.refresh,
-    )
+    if production_lookup.enabled():
+        result = production_lookup.public_record(name, location)
+    else:
+        result = quick_sourcer_client.find(
+            name, location, candidate_id=candidate_id, refresh=body.refresh,
+        )
     return {**result, "candidate_id": candidate_id or None, "searched": {"name": name, "location": location}}
 
 

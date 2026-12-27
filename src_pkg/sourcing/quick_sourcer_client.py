@@ -366,7 +366,8 @@ def normalize(payload: dict | None) -> dict:
     return result
 
 
-def _call(method: str, path: str, payload: dict | None = None, *, jobs: bool = False) -> dict:
+def _call(method: str, path: str, payload: dict | None = None, *, jobs: bool = False,
+          budget: float | None = None) -> dict:
     # Keep the configured timeout as one total budget. A gateway can return a
     # 502/503/504 early while the live-browser worker is being recycled; one
     # retry inside the remaining budget fixes that transient case without
@@ -390,9 +391,12 @@ def _call(method: str, path: str, payload: dict | None = None, *, jobs: bool = F
     )
     outcome = "failed"
     output_summary: dict = {}
-    deadline = time.monotonic() + config.QUICK_SOURCER_TIMEOUT
+    timeout = config.QUICK_SOURCER_TIMEOUT
+    deadline = time.monotonic() + (min(timeout, budget) if budget is not None else timeout)
     response = None
     try:
+        # Do not repeat a non-idempotent submission to the experimental service.
+        single_post = jobs and method.upper() == "POST"
         for attempt in range(2):
             remaining = deadline - time.monotonic()
             if remaining <= 1:
@@ -407,11 +411,11 @@ def _call(method: str, path: str, payload: dict | None = None, *, jobs: bool = F
                     timeout=remaining,
                 )
             except httpx.TransportError:
-                if attempt or deadline - time.monotonic() <= 2:
+                if single_post or attempt or deadline - time.monotonic() <= 2:
                     raise
                 time.sleep(min(0.5, max(0.0, deadline - time.monotonic() - 1)))
                 continue
-            if response.status_code not in {502, 503, 504} or attempt:
+            if single_post or response.status_code not in {502, 503, 504} or attempt:
                 break
             if deadline - time.monotonic() <= 2:
                 break

@@ -9,7 +9,7 @@ import time
 
 from . import (
     apify_lookup, ats_routing, config, healthboard_auth, nexus_delivery,
-    quick_sourcer_client, store,
+    production_lookup, quick_sourcer_client, store,
 )
 
 
@@ -132,6 +132,8 @@ def _terminal(job: dict, status: str, result: dict) -> dict:
     run_id = str(job.get("run_id") or "")
     public_status = str(result.get("status") or status)
     provider = apify_lookup.SOURCE if job.get("job_source") == apify_lookup.JOB else "quick_sourcer"
+    if job.get("job_source") == production_lookup.JOB:
+        provider = result.get("lookup_provider") or production_lookup.JOB
     store.record_enrichment_event(
         user_id or "local", candidate_id, public_status,
         provider=provider, run_id=run_id,
@@ -206,13 +208,14 @@ def _process_job(job: dict) -> dict:
         store.defer_contact_lookup_job(int(job["id"]))
         return {"status": "paused", "job_id": int(job["id"])}
     pilot = job.get("job_source") == apify_lookup.JOB
+    production = job.get("job_source") == production_lookup.JOB
     if pilot:
         if not apify_lookup.configured():
             return _retry(job, "Apify test is disabled.")
     elif str(job.get("job_source") or "") == "experimental_extension":
         if not (config.QUICK_SOURCER_JOBS_BASE_URL and config.QUICK_SOURCER_JOBS_API_KEY):
             return _retry(job, "experimental_hub_unconfigured")
-    elif not quick_sourcer_client.configured():
+    elif not production and not quick_sourcer_client.configured():
         return _retry(job, "lookup_provider_unavailable")
     candidate = store.get_candidate(candidate_id)
     if not candidate:
@@ -229,7 +232,13 @@ def _process_job(job: dict) -> dict:
                 candidate_id=candidate_id, status="processing", result={},
                 attempts=int(job.get("attempts") or 0),
             )
-        if pilot:
+        if production:
+            result = production_lookup.advance(job, candidate)
+            if result is None:
+                return {"status": "pending", "job_id": int(job["id"])}
+            if result.get("status") == "failed":
+                return _terminal(job, "failed", result)
+        elif pilot:
             try:
                 result = apify_lookup.advance(job, candidate)
             except apify_lookup.LookupFailure as exc:

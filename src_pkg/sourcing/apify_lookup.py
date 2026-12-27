@@ -1,4 +1,4 @@
-"""Server-only Apify adapter for the explicitly authorized version 57 pilot."""
+"""Server-only Apify adapter shared by production and the version 57 pilot."""
 from __future__ import annotations
 
 import json
@@ -117,7 +117,7 @@ def display_record(row):
     return {key: redact(row[key]) for key in FIELDS.split(",") if key in row}
 
 
-def parse(rows, name):
+def parse(rows, name, *, display=True):
     if not isinstance(rows, list) or len(rows) > 1:
         raise LookupFailure("Unexpected Apify dataset.")
     result = records._empty("not_found")
@@ -128,7 +128,8 @@ def parse(rows, name):
     if not isinstance(row, dict) or str(row.get("source") or "truepeoplesearch").lower() != "truepeoplesearch":
         raise LookupFailure("Unexpected Apify profile source.")
     # Display is independent of the existing automatic candidate update rules.
-    result["apify_display"] = display_record(row)
+    if display:
+        result["apify_display"] = display_record(row)
     reported = _text(row.get("fullName")) or " ".join(_text(row.get(k)) for k in ("givenName", "familyName")).strip()
     result["name"] = reported
     if row.get("freePlanNote"):
@@ -155,23 +156,24 @@ def parse(rows, name):
     return result
 
 
-def poll(rid, name):
+def poll(rid, name, *, display=True):
     run = _run(_request("actor-runs/" + _id(rid)), rid)
     if run.get("status") in {"READY", "RUNNING", "TIMING-OUT", "ABORTING"}:
         return None
     if run.get("status") != "SUCCEEDED":
         raise LookupFailure("Apify did not finish successfully.")
     dataset = _id(run.get("defaultDatasetId"))
-    result = parse(_request(f"datasets/{dataset}/items?format=json&clean=true&limit=1&fields={FIELDS}"), name)
+    result = parse(_request(f"datasets/{dataset}/items?format=json&clean=true&limit=1&fields={FIELDS}"), name,
+                   display=display)
     result["apify_run_id"] = rid
     return result
 
 
-def find(name, location):
-    deadline = time.monotonic() + 145
+def find(name, location, *, wait_seconds=145, display=True):
+    deadline = time.monotonic() + wait_seconds
     rid = start(name, location)
     while time.monotonic() < deadline:
-        result = poll(rid, name)
+        result = poll(rid, name, display=display)
         if result is not None:
             return result
         time.sleep(1.5)

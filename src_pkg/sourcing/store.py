@@ -3008,6 +3008,7 @@ def enqueue_contact_lookup_jobs(run_id: str, candidate_ids, requested_by: str = 
     target = "ceipal" if str(delivery_target or "").casefold() == "ceipal" else "nexus"
     source = (
         "halo_backfill" if str(job_source).casefold() == "halo_backfill"
+        else "apify_primary" if job_source == "apify_primary"
         else "apify_extension" if job_source == "apify_extension"
         else "experimental_extension" if str(job_source).casefold() == "experimental_extension"
         else "extension"
@@ -3061,7 +3062,7 @@ def enqueue_contact_lookup_jobs(run_id: str, candidate_ids, requested_by: str = 
                        ON CONFLICT(job_key) DO NOTHING""",
                     (job_key, normalized_run, candidate_id, owner, target, source,
                      normalized_priority, refs.get(candidate_id, ""),
-                     "experimental_queued" if source in ("experimental_extension", "apify_extension") else "queued",
+                     "experimental_queued" if source in ("experimental_extension", "apify_extension", "apify_primary") else "queued",
                      now, now),
                 )
     return list_contact_lookup_jobs(
@@ -3102,7 +3103,7 @@ def defer_contact_lookup_job(job_id: int, reason: str = "user_paused") -> None:
     with _conn() as connection:
         connection.execute(
             """UPDATE contact_lookup_queue
-               SET status=CASE WHEN job_source IN ('experimental_extension','apify_extension')
+               SET status=CASE WHEN job_source IN ('experimental_extension','apify_extension','apify_primary')
                                THEN 'experimental_queued' ELSE 'queued' END,
                    attempts=CASE WHEN attempts>0 THEN attempts-1 ELSE 0 END,
                    next_attempt_at=0,lease_until=0,last_error=?,updated=?
@@ -3165,7 +3166,7 @@ def recent_experimental_lookup_jobs(limit: int = 50, before_id: int = 0) -> list
             """SELECT id, job_key, run_id, candidate_id, requested_by, status,
                       attempts, result, last_error, created, updated
                FROM contact_lookup_queue
-               WHERE job_source='experimental_extension' AND (?=0 OR id<?)
+               WHERE job_source IN ('experimental_extension','apify_primary') AND (?=0 OR id<?)
                ORDER BY id DESC LIMIT ?""",
             (max(0, int(before_id)), max(0, int(before_id)), count),
         ).fetchall()
@@ -3186,7 +3187,7 @@ def get_experimental_lookup_job(job_id: int) -> dict | None:
             """SELECT id, job_key, run_id, candidate_id, requested_by, status,
                       attempts, result, last_error, created, updated
                FROM contact_lookup_queue
-               WHERE id=? AND job_source='experimental_extension' LIMIT 1""",
+               WHERE id=? AND job_source IN ('experimental_extension','apify_primary') LIMIT 1""",
             (int(job_id),),
         ).fetchone()
     if row is None:
@@ -3229,7 +3230,7 @@ def diagnostics_activity_snapshot(limit: int = 50) -> dict:
         ).fetchall()
         lookup_counts = connection.execute(
             """SELECT status,COUNT(*) AS jobs FROM contact_lookup_queue
-               WHERE job_source='experimental_extension'
+               WHERE job_source IN ('experimental_extension','apify_primary')
                  AND status IN ('experimental_queued','experimental_retry',
                                 'experimental_processing','queued','retry','processing')
                GROUP BY status""",
@@ -3280,7 +3281,7 @@ def claim_contact_lookup_jobs(
                 )
             connection.execute(
                 """UPDATE contact_lookup_queue
-                   SET status=CASE WHEN job_source IN ('experimental_extension','apify_extension')
+                   SET status=CASE WHEN job_source IN ('experimental_extension','apify_extension','apify_primary')
                                    THEN 'experimental_retry' ELSE 'retry' END,
                        lease_until=0,next_attempt_at=?,updated=?,
                        last_error='worker_restarted'
@@ -3310,7 +3311,7 @@ def claim_contact_lookup_jobs(
                 f"""SELECT q0.* FROM contact_lookup_queue q0
                    WHERE {common} AND q0.job_source<>'halo_backfill'
                      AND (q0.status IN ('queued','retry') OR
-                          (q0.job_source IN ('experimental_extension','apify_extension') AND
+                          (q0.job_source IN ('experimental_extension','apify_extension','apify_primary') AND
                            q0.status IN ('experimental_queued','experimental_retry')))
                    ORDER BY q0.priority DESC,q0.created,q0.id LIMIT ?""",
                 (now, capacity),
@@ -3335,7 +3336,7 @@ def claim_contact_lookup_jobs(
             for row in [*extension_rows, *backfill_rows]:
                 updated = connection.execute(
                     """UPDATE contact_lookup_queue
-                       SET status=CASE WHEN job_source IN ('experimental_extension','apify_extension')
+                       SET status=CASE WHEN job_source IN ('experimental_extension','apify_extension','apify_primary')
                                        THEN 'experimental_processing' ELSE 'processing' END,
                            attempts=attempts+1,lease_until=?,updated=?
                        WHERE id=? AND status IN ('queued','retry',
@@ -3364,7 +3365,7 @@ def finish_contact_lookup_job(job_id: int, status: str, result=None, *, error: s
     with _conn() as connection:
         connection.execute(
             """UPDATE contact_lookup_queue
-               SET status=CASE WHEN job_source IN ('experimental_extension','apify_extension') AND ?='retry'
+               SET status=CASE WHEN job_source IN ('experimental_extension','apify_extension','apify_primary') AND ?='retry'
                                THEN 'experimental_retry' ELSE ? END,
                    result=?,last_error=?,next_attempt_at=?,lease_until=0,updated=?
                WHERE id=? AND status IN ('processing','experimental_processing')""",
@@ -3569,7 +3570,7 @@ def resume_batch_peers(candidate_id, user_id, destination):
         anchors = connection.execute(
             """SELECT run_id,job_source,created,status,delivery_target FROM contact_lookup_queue
                WHERE candidate_id=? AND requested_by=? AND created>=?
-                 AND job_source IN ('extension','experimental_extension','apify_extension')
+                 AND job_source IN ('extension','experimental_extension','apify_extension','apify_primary')
                ORDER BY created DESC,id DESC LIMIT 2""",
             (candidate_id, user_id, time.time() - 3600),
         ).fetchall()
