@@ -13,9 +13,9 @@ HUB = "experimental_hub"
 
 
 def enabled():
-    # Activate only on the authenticated service with the dedicated Apify credential.
+    # A pilot token alone must never route regular extension traffic to Apify.
     return (healthboard_auth.enabled() and apify.configured()
-            and os.getenv("MEDHUNT_APIFY_PRIMARY", "1").strip().lower() in ("1", "true", "yes", "on"))
+            and os.getenv("MEDHUNT_APIFY_PRIMARY", "0").strip().lower() in ("1", "true", "yes", "on"))
 
 
 def fallback_ready():

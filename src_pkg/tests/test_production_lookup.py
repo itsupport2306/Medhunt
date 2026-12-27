@@ -13,7 +13,7 @@ from sourcing import (apify_lookup, config, contact_lookup_queue as queue, healt
 @pytest.fixture
 def service(monkeypatch):
     monkeypatch.setenv("APIFY_TEST_TOKEN", "fake-apify-key")
-    monkeypatch.delenv("MEDHUNT_APIFY_PRIMARY", raising=False)
+    monkeypatch.setenv("MEDHUNT_APIFY_PRIMARY", "1")
     monkeypatch.setattr(healthboard_auth, "enabled", lambda: True)
     monkeypatch.setattr(healthboard_auth, "medhunt_contact_lookup_limit", lambda uid: 10)
     monkeypatch.setattr(healthboard_auth, "report_enrichment", lambda *args, **kwargs: True)
@@ -85,6 +85,29 @@ def service(monkeypatch):
     s.tick = tick
     s.read = lambda: api.contact_lookup_queue_status(s.batch, s.request)["items"][0]["result"]
     return s
+
+
+def test_pilot_token_does_not_enable_apify_for_regular_users(service, monkeypatch):
+    s = service
+    monkeypatch.delenv("MEDHUNT_APIFY_PRIMARY", raising=False)
+    assert api.health()["pilot_ready"] and not api.health()["primary_active"]
+    api.enqueue_experimental_contact_lookups(s.batch, s.request)
+    job = store.claim_contact_lookup_job()
+    assert job["job_source"] == "experimental_extension"
+    assert queue._process_job(job)["status"] == "pending"
+    assert s.hits == ["hub"]
+    api.enqueue_contact_lookups(api.ContactLookupBatchIn(
+        run_id="ordinary", candidate_ids=[s.cid], confirmed=True), s.request)
+    assert store.claim_contact_lookup_job()["job_source"] == "extension"
+
+
+def test_previously_queued_primary_switches_to_hub_when_disabled(service, monkeypatch):
+    s = service
+    api.enqueue_experimental_contact_lookups(s.batch, s.request)
+    monkeypatch.delenv("MEDHUNT_APIFY_PRIMARY", raising=False)
+    assert s.tick() == "pending"
+    assert s.tick() == "succeeded"
+    assert s.hits == ["hub", "hub_poll"]
 
 
 @pytest.mark.parametrize("submit", [api.enqueue_experimental_contact_lookups, api.enqueue_contact_lookups])
