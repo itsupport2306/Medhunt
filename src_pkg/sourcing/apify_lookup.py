@@ -16,6 +16,8 @@ TESTERS = frozenset({
     "kirti.s@radixsol.com",
     "radhekrishn1701@gmail.com",
     "shiwani.j@radixsol.com",
+    "ricky@radixsol.com",
+    "ashwin.b@radixsol.com",
 })
 SOURCE = "apify_truepeoplesearch"
 JOB = "apify_extension"

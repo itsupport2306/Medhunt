@@ -85,6 +85,7 @@ def test_restricted(pilot, problem, monkeypatch):
 @pytest.mark.parametrize("email", [
     "lucky@radixsol.com", "kirti.s@radixsol.com",
     "radhekrishn1701@gmail.com", "shiwani.j@radixsol.com",
+    "ricky@radixsol.com", "ashwin.b@radixsol.com",
 ])
 def test_queue_to_ats(pilot, destination, email, monkeypatch):
     cid, req, calls, deliveries = pilot

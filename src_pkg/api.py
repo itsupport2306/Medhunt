@@ -65,7 +65,7 @@ async def lifespan(_app: FastAPI):
         nexus_delivery.stop()
 
 
-APP_VERSION = "3.37.22"
+APP_VERSION = "3.37.23"
 
 app = FastAPI(
     title="Medhunt Sourcing Assistant",
