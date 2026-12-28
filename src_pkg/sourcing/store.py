@@ -1027,11 +1027,8 @@ def enqueue_ceipal_delivery(candidate_id: int, resume_id: int, user_id: str) -> 
                  candidate_id,user_id,resume_id,status,created,updated
                ) VALUES(?,?,?,'pending',?,?)
                ON CONFLICT(candidate_id,user_id) DO UPDATE SET
-                 resume_id=excluded.resume_id,
-                 status=CASE WHEN ceipal_resume_deliveries.status IN
-                   ('uploaded','already_in_ceipal','writing','indeterminate')
-                   THEN ceipal_resume_deliveries.status ELSE 'pending' END,
-                 updated=excluded.updated""",
+                 resume_id=excluded.resume_id,status='pending',updated=excluded.updated
+                 WHERE ceipal_resume_deliveries.status IN ('pending','failed')""",
             (int(candidate_id), str(user_id or "local")[:200], int(resume_id), now, now),
         )
         row = connection.execute(
@@ -1084,7 +1081,7 @@ def mark_ceipal_delivery_writing(delivery_id: int, lease_until: float) -> bool:
 
 def finish_ceipal_delivery(delivery_id: int, lease_until: float,
                            status: str, error: str = "") -> bool:
-    allowed = {"uploaded", "already_in_ceipal", "failed", "indeterminate"}
+    allowed = {"uploaded", "already_in_ceipal", "failed", "indeterminate", "halo_pending"}
     if status not in allowed:
         raise ValueError("Unsupported CEIPAL delivery status")
     with _conn() as connection:
@@ -1094,6 +1091,69 @@ def finish_ceipal_delivery(delivery_id: int, lease_until: float,
             (status, str(error or "")[:240], time.time(), int(delivery_id), float(lease_until)),
         )
     return updated.rowcount == 1
+
+
+def pending_ceipal_receipts():
+    # Poll only rows acknowledged by Halo. Legacy queued acknowledgements
+    # were stored as indeterminate. Never convert these back to write jobs.
+    with _conn() as conn, conn.transaction():
+        if conn.postgres:
+            conn.execute("SELECT pg_advisory_xact_lock(hashtext(?))", ("ceipal-receipts",))
+        rows = conn.execute(
+            """SELECT d.*,r.eligibility,p.created AS resume_created
+               FROM ceipal_resume_deliveries d
+               JOIN medhunt_ats_routes r ON r.candidate_id=d.candidate_id AND r.user_id=d.user_id
+               JOIN resumes p ON p.id=d.resume_id AND p.candidate_id=d.candidate_id
+               WHERE r.destination='ceipal' AND d.status IN ('halo_pending','indeterminate')
+                 AND d.lease_until<=? AND d.last_error=''
+               ORDER BY d.lease_until, d.id""", (time.time(),))
+        output = []
+        for item in rows:
+            row = dict(item)
+            receipt = json.loads(row["eligibility"] or "{}").get("ceipal_upload") or {}
+            if receipt.get("state") in {"queued", "retrying", "verifying"}:
+                row["receipt"] = receipt
+                output.append(row)
+                if len(output) == 100:
+                    break
+        if output:
+            # Rotate missing or ambiguous receipts behind the rest of the queue.
+            # This lease only schedules reads and cannot enable a submission.
+            lease = time.time() + 120
+            ids = [r["id"] for r in output]
+            slots = ",".join("?" for _ in ids)
+            conn.execute(f"""UPDATE ceipal_resume_deliveries SET lease_until=?
+                             WHERE id IN ({slots}) AND status IN ('halo_pending','indeterminate')""",
+                         (lease, *ids))
+            for row in output:
+                row["lease_until"] = lease
+        return output
+
+
+def save_ceipal_receipt(row, status, receipt, error=""):
+    if status not in {"uploaded", "already_in_ceipal", "halo_pending", "indeterminate"}:
+        raise ValueError("Invalid receipt status")
+    now = time.time()
+    eligibility = json.loads(row["eligibility"])
+    eligibility["ceipal_upload"] = receipt
+    with _conn() as conn, conn.transaction():
+        saved = conn.execute(
+            """UPDATE ceipal_resume_deliveries
+               SET status=?,last_error=?,lease_until=?,updated=?
+               WHERE id=? AND resume_id=? AND status=? AND updated=? AND lease_until=?""",
+            (status, error, now + 30 if status == "halo_pending" else 0, now,
+             row["id"], row["resume_id"], row["status"], row["updated"], row["lease_until"]),
+        )
+        if not saved.rowcount:
+            return False
+        if conn.execute(
+            """UPDATE medhunt_ats_routes SET eligibility=?, updated=?
+               WHERE candidate_id=? AND user_id=? AND destination='ceipal' AND eligibility=?""",
+            (json.dumps(eligibility, separators=(",", ":")), now, row["candidate_id"],
+             row["user_id"], row["eligibility"]),
+        ).rowcount != 1:
+            raise RuntimeError("Route changed while reconciling CEIPAL.")
+    return True
 
 
 def get_ceipal_delivery(candidate_id: int, user_id: str) -> dict | None:

@@ -37,6 +37,7 @@ def test_ats_delivery_starts_two_independent_workers(monkeypatch, destination):
         monkeypatch.setattr(module.config, "NEXUS_DELIVERY_WORKERS", 2)
         monkeypatch.setattr(module.nexus_sync, "close_thread_client", lambda: None)
     else:
+        monkeypatch.setattr(module, "reconcile_receipts", lambda: 0)
         monkeypatch.setattr(module.config, "CEIPAL_DELIVERY_WORKERS", 2)
         monkeypatch.setattr(module.config, "MEDHUNT_HEALTHBOARD_SERVICE_TOKEN", "test")
         monkeypatch.setattr(module.healthboard_auth, "enabled", lambda: True)

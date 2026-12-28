@@ -65,7 +65,7 @@ async def lifespan(_app: FastAPI):
         nexus_delivery.stop()
 
 
-APP_VERSION = "3.37.27"
+APP_VERSION = "3.37.28"
 
 app = FastAPI(
     title="Medhunt Sourcing Assistant",
@@ -1003,7 +1003,7 @@ def ceipal_delivery_summary(body: NexusDeliverySummaryIn, request: Request):
                 group, reason = "uploaded", "Resume submitted to Ceipal."
             elif status == "already_in_ceipal" or upload.get("state") == "already_in_ceipal":
                 group, reason = "already_in_ceipal", "Candidate already exists in Ceipal."
-            elif status in {"pending", "processing", "writing"}:
+            elif status in {"pending", "processing", "writing", "halo_pending"}:
                 group, reason = "pending", "Ceipal resume delivery is in progress."
             elif status in {"failed", "indeterminate"} or upload.get("state") == "indeterminate":
                 group = "failed"

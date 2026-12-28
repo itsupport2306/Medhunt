@@ -161,7 +161,7 @@ def medhunt_ceipal_candidate(*, user_id: str, candidate: dict) -> dict:
     response = httpx.post(
         _url("/api/extension/medhunt/ceipal-candidate"),
         verify=verified_context(),
-        headers={"X-Medhunt-Service-Token": token},
+        headers={"X-Medhunt-Service-Token": token, "Prefer": "respond-async"},
         json={"user_id": str(user_id or ""), **dict(candidate or {})},
         timeout=config.MEDHUNT_CEIPAL_TIMEOUT_SECONDS,
     )
@@ -175,6 +175,22 @@ def medhunt_ceipal_candidate(*, user_id: str, candidate: dict) -> dict:
     if not isinstance(payload, dict):
         raise RuntimeError("Halo Ceipal upload returned an invalid response.")
     return payload
+
+
+def ceipal_receipts(items: list[dict]) -> list[dict]:
+    token = config.MEDHUNT_HEALTHBOARD_SERVICE_TOKEN
+    if not enabled() or not token or not 1 <= len(items) <= 100:
+        raise RuntimeError("CEIPAL receipt checks are unavailable.")
+    response = httpx.post(
+        _url("/api/extension/medhunt/ceipal-receipts"),
+        verify=verified_context(), headers={"X-Medhunt-Service-Token": token},
+        json={"items": items}, timeout=20,
+    )
+    response.raise_for_status()
+    records = response.json()["items"]
+    if not isinstance(records, list):
+        raise RuntimeError("Invalid CEIPAL receipt response.")
+    return records
 
 
 def medhunt_contact_lookup_limit(user_id: str) -> int | None:

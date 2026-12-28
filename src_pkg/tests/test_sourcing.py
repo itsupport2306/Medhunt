@@ -5240,3 +5240,56 @@ def test_zoom_sms_rejects_messages_over_29_words_before_calling_zoom(monkeypatch
             assert sent_messages == []
 
     asyncio.run(exercise())
+
+
+def test_ceipal_async_handoff_and_read_only_confirmation(monkeypatch):
+    store.reset()
+    cid = store.add_candidate("Jane Smith", "Boston, MA", source="indeed")
+    store.set_candidate_ats_route(cid, "recruiter-1", "ceipal")
+    resume = store.attach_resume(cid, "jane.pdf", _readable_resume("Jane Smith"))
+    monkeypatch.setattr(contact_access, "project_candidate", lambda c: {
+        "contacts_trusted": True, "emails": ["jane@example.test"], "phones": [], "phone_contacts": [],
+    })
+    sent = []
+    monkeypatch.setattr(healthboard_auth, "medhunt_ceipal_candidate", lambda **kw:
+                        sent.append(1) or {"state":"queued", "delivery_id":"receipt"})
+    assert ceipal_delivery.queue_resume(cid, resume["id"], "recruiter-1") == "queued"
+    assert ceipal_delivery.process_once()["status"] == "halo_pending"
+    assert ceipal_delivery.queue_resume(cid, resume["id"], "recruiter-1") == "queued"
+    assert ceipal_delivery.process_once() is None
+    monkeypatch.setattr(healthboard_auth, "ceipal_receipts", lambda items: [
+        {**items[0], "state":"uploaded_to_ceipal", "applicant_id":"abc", "resume_submitted":True}])
+    assert ceipal_delivery.reconcile_receipts() == 1
+    assert ceipal_delivery.reconcile_receipts() == 0
+    assert store.get_ceipal_delivery(cid, "recruiter-1")["status"] == "uploaded"
+    assert ceipal_delivery.process_once() is None and sent == [1]
+
+
+def test_ceipal_legacy_receipts_are_scoped_and_never_replayed(monkeypatch):
+    store.reset()
+    cids = []
+    for i in range(8):
+        cid = store.add_candidate("Jane Smith", "Boston, MA", source="indeed", source_id=str(i))
+        cids.append(cid)
+        store.set_candidate_ats_route(cid, "r", "ceipal", {"ceipal_upload":{"state":"queued"}})
+        resume = store.attach_resume(cid, "jane.pdf", _readable_resume("Jane Smith"))
+        store.enqueue_ceipal_delivery(cid, resume["id"], "r")
+        row = store.claim_ceipal_delivery()
+        assert store.mark_ceipal_delivery_writing(row["id"], row["lease_until"])
+        assert store.finish_ceipal_delivery(row["id"], row["lease_until"], "indeterminate")
+    def receipts(items):
+        results = [{**q, "state":"uploaded_to_ceipal", "resume_submitted":True, "applicant_id":"id",
+                    "created":time.time(), "delivery_id":str(i)} for i,q in enumerate(items)]
+        results[1]["state"] = "already_in_ceipal"
+        results[2]["state"] = "verifying"
+        results[3]["user_id"] = "wrong"
+        results[4]["created"] -= 3600
+        results[5]["resume_submitted"] = False
+        results.append(results[6])
+        results[7]["state"] = "needs_review"
+        return results
+    monkeypatch.setattr(healthboard_auth, "ceipal_receipts", receipts)
+    assert ceipal_delivery.reconcile_receipts() == 4
+    assert [store.get_ceipal_delivery(c, "r")["status"] for c in cids] == [
+        "uploaded", "already_in_ceipal", "halo_pending", *(["indeterminate"] * 5)]
+    assert ceipal_delivery.process_once() is None

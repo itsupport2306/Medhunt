@@ -46,7 +46,7 @@ def queue_resume(candidate_id: int, resume_id: int, user_id: str) -> str:
     existing = store.get_ceipal_delivery(candidate_id, owner) or {}
     if existing.get("status") in {"uploaded", "already_in_ceipal", "indeterminate"}:
         return str(existing["status"])
-    if existing.get("status") in {"processing", "writing"}:
+    if existing.get("status") in {"processing", "writing", "halo_pending"}:
         return "queued"
     eligibility["ceipal_upload"] = {"state": "queued", "checked": False}
     store.set_candidate_ats_route(candidate_id, owner, "ceipal", eligibility)
@@ -124,7 +124,15 @@ def upload_candidate(candidate_id: int, user_id: str, resume_id: int | None = No
         result = healthboard_auth.medhunt_ceipal_candidate(
             user_id=owner, candidate=payload,
         )
-        state = str(result.get("state") or "uploaded_to_ceipal")
+        state = str(result.get("state") or "indeterminate")
+        delivery_id = str(result.get("delivery_id") or "")
+        if state in {"queued", "retrying", "verifying"}:
+            if not delivery_id:
+                raise RuntimeError("Halo returned no CEIPAL receipt.")
+            eligibility["ceipal_upload"] = {"state": state, "checked": False,
+                                             "delivery_id": delivery_id}
+            store.set_candidate_ats_route(candidate_id, owner, "ceipal", eligibility)
+            return "halo_pending"
         if state == "uploaded_to_ceipal" and resume_id is not None and result.get("resume_submitted") is not True:
             raise RuntimeError("Halo did not confirm that the resume was submitted to Ceipal.")
         eligibility["ceipal_upload"] = {
@@ -171,7 +179,7 @@ def process_once() -> dict | None:
         result = upload_candidate(
             int(delivery["candidate_id"]), str(delivery["user_id"]), int(delivery["resume_id"]),
         )
-        status = result if result in {"uploaded", "already_in_ceipal", "failed"} else "indeterminate"
+        status = result if result in {"uploaded", "already_in_ceipal", "failed", "halo_pending"} else "indeterminate"
         store.finish_ceipal_delivery(delivery_id, lease_until, status)
         return {"status": status, "delivery_id": delivery_id}
     except Exception as exc:
@@ -180,6 +188,60 @@ def process_once() -> dict | None:
         )
         logging.getLogger("medhunt.ceipal").exception("CEIPAL delivery worker failed")
         return {"status": "indeterminate", "delivery_id": delivery_id}
+
+
+def reconcile_receipts():
+    """Reconcile confirmed Halo acknowledgements without any applicant writes."""
+    rows = store.pending_ceipal_receipts()
+    if not rows:
+        return 0
+    queries = [{"user_id": r["user_id"], "candidate_id": str(r["candidate_id"]),
+                "delivery_id": r["receipt"].get("delivery_id", "")} for r in rows]
+    by_key = {}
+    for entry in healthboard_auth.ceipal_receipts(queries):
+        key = (entry.get("user_id"), entry.get("candidate_id"))
+        by_key[key] = entry if key not in by_key else None
+    changed = 0
+    for row, query in zip(rows, queries):
+        item = by_key.get((query["user_id"], query["candidate_id"]))
+        if not item or not item.get("delivery_id"):
+            continue
+        if query["delivery_id"]:
+            if query["delivery_id"] != item["delivery_id"]:
+                continue
+        else:
+            # Legacy jobs have no receipt ID. Require exactly one scoped
+            # event inside the original delivery window for this resume.
+            start = max(row["created"], row["resume_created"] or 0)
+            if not start - 5 <= float(item.get("created") or 0) <= row["updated"] + 5:
+                continue
+        state = item.get("state")
+        error = ""
+        if state == "uploaded_to_ceipal" and item.get("applicant_id") and item.get("resume_submitted") is True:
+            status = "uploaded"
+        elif state == "already_in_ceipal" and item.get("applicant_id"):
+            status = "already_in_ceipal"
+        elif state in {"queued", "retrying", "verifying"}:
+            status = "halo_pending"
+        elif state in {"failed", "needs_review"}:
+            status = "indeterminate"
+            error = "Halo could not confirm delivery. Check CEIPAL before any manual action."
+        else:
+            continue
+        receipt = {key: item[key] for key in ("delivery_id", "state", "applicant_id", "checked",
+                                              "resume_submitted") if key in item}
+        changed += int(store.save_ceipal_receipt(row, status, receipt, error))
+    return changed
+
+
+def _watch_receipts():
+    while not _STOP.is_set():
+        try:
+            count = reconcile_receipts()
+        except Exception as exc:
+            logging.getLogger("medhunt.ceipal").warning("CEIPAL receipt check failed (%s)", type(exc).__name__)
+            count = 0
+        _STOP.wait(2 if count == 100 else 12)
 
 
 def _run() -> None:
@@ -213,6 +275,7 @@ def start() -> None:
             )
             for index in range(config.CEIPAL_DELIVERY_WORKERS)
         ]
+        _THREADS.append(threading.Thread(target=_watch_receipts, name="ceipal-receipts", daemon=True))
         for thread in _THREADS:
             thread.start()
 
