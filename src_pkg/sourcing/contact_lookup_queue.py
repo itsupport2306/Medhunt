@@ -8,7 +8,7 @@ import threading
 import time
 
 from . import (
-    apify_lookup, ats_routing, config, healthboard_auth, nexus_delivery,
+    apify_lookup, ats_routing, ceipal_delivery, config, healthboard_auth, nexus_delivery,
     production_lookup, quick_sourcer_client, store,
 )
 
@@ -285,6 +285,14 @@ def _process_job(job: dict) -> dict:
             except Exception as exc:
                 logging.getLogger("medhunt.nexus").warning(
                     "Nexus queueing deferred for candidate %s (%s).",
+                    candidate_id, type(exc).__name__,
+                )
+        elif found and destination == "ceipal" and result.get("resume_required"):
+            try:
+                ceipal_delivery.queue_saved_indeed(candidate, user_id)
+            except Exception as exc:
+                logging.getLogger("medhunt.ceipal").warning(
+                    "Ceipal queueing deferred for candidate %s (%s).",
                     candidate_id, type(exc).__name__,
                 )
         return terminal

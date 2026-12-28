@@ -65,7 +65,7 @@ async def lifespan(_app: FastAPI):
         nexus_delivery.stop()
 
 
-APP_VERSION = "3.37.24"
+APP_VERSION = "3.37.25"
 
 app = FastAPI(
     title="Medhunt Sourcing Assistant",
@@ -528,7 +528,7 @@ def _public_resume(resume: dict | None) -> dict:
     allowed = (
         "id", "candidate_id", "filename", "mime_type", "size", "created",
         "deduplicated", "contact_sheet_embedded", "contacts_saved",
-        "ceipal_sync_status",
+        "ceipal_sync_status", "contact_review_required",
     )
     return {key: source.get(key) for key in allowed if key in source}
 
@@ -1828,7 +1828,7 @@ def candidate(cid: int, request: Request):
     projected = _public_candidate(c, actor)
     projected["outreach"] = store.list_outreach(cid)
     projected["resumes"] = [
-        _public_resume(resume) for resume in store.eligible_resumes(cid)
+        _public_resume(resume) for resume in store.eligible_resumes(cid, include_originals=True)
     ]
     return projected
 
@@ -1886,7 +1886,7 @@ def _store_resume_pdf(cid: int, filename: str, data: bytes, user_id: str = "loca
             _validate_resume_profile(candidate, profile)
         if resume_identity.applies(candidate):
             data, extraction = resume_identity.original(data, candidate)
-            problem = resume_identity.reason(candidate, extraction)
+            problem = resume_identity.document_reason(candidate, extraction)
             if problem == "name" and _recover_batch_resume(candidate, user_id, data, extraction):
                 problem = "recovered_for_batch_peer"
             if problem:
@@ -1930,10 +1930,33 @@ def _recover_batch_resume(candidate, user_id, data, extraction):
 def _save_checked_resume(candidate, filename, data, user_id, extraction):
     cid = int(candidate["id"])
     recovered = "recovered_from_candidate_id" in extraction
-    problem = resume_identity.reason(candidate, extraction)
+    problem = resume_identity.document_reason(candidate, extraction)
     if problem:
         raise resume_identity.IdentityHold(problem)
     contactable = contact_access.project_candidate(candidate)
+    if resume_identity.applies(candidate):
+        conflict = resume_identity.contact_conflict(candidate, extraction)
+        contactable = resume_identity.contact_projection(candidate, extraction, contactable)
+        if conflict:
+            extraction["corroborated_only"] = True
+        if (conflict or any((extraction.get("header_contacts") or {}).values())) and not (
+            contactable.get("contacts_trusted") is True
+            and (contactable.get("phones") or contactable.get("emails"))
+        ):
+            if recovered:
+                raise resume_identity.IdentityHold("untrusted_contact")
+            # Preserve only the verified original in private DB storage. No
+            # generated page, public object URL, or automatic ATS delivery.
+            digest = hashlib.sha256(data).hexdigest()
+            extraction.update(original_only=True, contact_sheet_embedded=False,
+                              verified_pdf_sha256=digest)
+            saved = store.attach_resume(cid, "resume.pdf", data, checksum_sha256=digest,
+                                        extraction=extraction, requested_by=user_id)
+            logging.getLogger("medhunt.resume").info(
+                "Original saved for contact review candidate_id=%s", cid)
+            return {**saved, "contacts_saved": False, "contact_sheet_embedded": False,
+                    "contact_review_required": True, "nexus_sync_status": "contact_review",
+                    "ceipal_sync_status": "contact_review"}
     if recovered and (contactable.get("contacts_trusted") is not True
                       or not (contactable.get("phones") or contactable.get("emails"))):
         raise resume_identity.IdentityHold("untrusted_contact")
@@ -1971,6 +1994,7 @@ def _save_checked_resume(candidate, filename, data, user_id, extraction):
     checksum = hashlib.sha256(data).hexdigest()
     if resume_identity.applies(candidate):
         extraction["verified_pdf_sha256"] = checksum
+        extraction["contact_sheet_embedded"] = contact_sheet_embedded
     existing = store.get_resume_by_checksum(cid, checksum)
     if existing:
         if recovered:
@@ -2074,7 +2098,7 @@ def _merge_resume_profile(cid: int, candidate: dict, profile: ProfileImportIn, e
         updates["source_url"] = row["source_url"]
     if row.get("source_id") and not str(candidate.get("source_id") or "").strip():
         updates["source_id"] = row["source_id"]
-    problem = resume_identity.reason({**candidate, **updates}, extraction)
+    problem = resume_identity.document_reason({**candidate, **updates}, extraction)
     if problem:
         raise resume_identity.IdentityHold(problem)
     store.update_candidate(cid, **updates)
@@ -2147,7 +2171,13 @@ def attach_captured_resume(cid: int, body: ResumeCaptureIn, request: Request):
         filename = f"{filename}.pdf"
     resume = _store_resume_pdf(cid, filename, data, str(actor.get("sub") or "local"),
                                profile=body.profile)
-    refreshed = contact_access.project_candidate(store.get_candidate(cid))
+    current = store.get_candidate(cid)
+    refreshed = contact_access.project_candidate(current)
+    if resume.get("contact_review_required"):
+        refreshed = {}
+    elif resume_identity.applies(current):
+        parsed = (store.get_resume_extraction(resume["id"], cid) or {}).get("extraction")
+        refreshed = resume_identity.contact_projection(current, parsed, refreshed)
     return {
         "attached": True,
         "resume": _public_resume(resume),
@@ -2181,7 +2211,12 @@ def get_resume(cid: int, resume_id: int):
     try:
         if resume_identity.applies(candidate):
             parsed = (store.get_resume_extraction(resume_id, cid) or {}).get("extraction")
-            resume_identity.verify_stored(data, candidate, resume, parsed)
+            parsed = resume_identity.verify_stored(data, candidate, resume, parsed, allow_original=True)
+            if parsed.get("original_only"):
+                return Response(content=data, media_type="application/pdf",
+                                headers={"Content-Disposition": 'inline; filename="resume.pdf"',
+                                         "Cache-Control": "private, no-store"})
+            current = resume_identity.contact_projection(candidate, parsed, current)
         data, _ = resume_enrichment.refresh_contact_sheet(data, current)
     except resume_identity.IdentityHold as exc:
         raise HTTPException(409, "Resume identity requires review.") from exc
@@ -2199,6 +2234,13 @@ def _route_enriched_lookup(candidate_id: int, lookup: dict, actor: dict) -> dict
     user_id = str(actor.get("sub") or "local")
     ats_routing.set_candidate_target(candidate_id, destination, user_id)
     result = dict(lookup or {})
+    if destination == "ceipal" and result.get("status") == "found" and result.get("resume_required"):
+        try:
+            ceipal_delivery.queue_saved_indeed(store.get_candidate(candidate_id) or {}, user_id)
+        except Exception as exc:
+            logging.getLogger("medhunt.ceipal").warning(
+                "Ceipal queueing deferred for candidate %s (%s).", candidate_id, type(exc).__name__,
+            )
     return {**result, "ats_destination": destination}
 
 

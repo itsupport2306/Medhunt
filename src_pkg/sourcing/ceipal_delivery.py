@@ -16,6 +16,17 @@ _THREADS: list[threading.Thread] = []
 _THREAD_LOCK = threading.Lock()
 
 
+def queue_saved_indeed(candidate: dict, user_id: str) -> None:
+    """Version 57 skips the upload endpoint when an existing cover is detected."""
+    if not resume_identity.applies(candidate):
+        return
+    cid = int(candidate["id"])
+    for row in store.eligible_resumes(cid):
+        if row.get("contact_sheet_embedded"):
+            queue_resume(cid, int(row["id"]), user_id)
+            return
+
+
 def queue_resume(candidate_id: int, resume_id: int, user_id: str) -> str:
     """Queue only a stored resume with trusted contact details."""
     owner = str(user_id or "local")
@@ -54,7 +65,10 @@ def _resume_payload(candidate_id: int, resume_id: int, candidate: dict, projecte
         raise RuntimeError("Stored Ceipal resume is unavailable or invalid.")
     if resume_identity.applies(candidate):
         parsed = (store.get_resume_extraction(resume_id, candidate_id) or {}).get("extraction")
-        resume_identity.verify_stored(data, candidate, resume, parsed)
+        parsed = resume_identity.verify_stored(data, candidate, resume, parsed)
+        projected = resume_identity.contact_projection(candidate, parsed, projected)
+        if not projected.get("emails") and not projected.get("phones"):
+            raise resume_identity.IdentityHold("contact_review")
         data, _ = resume_enrichment.refresh_contact_sheet(data, projected)
         if len(data) > config.RESUME_MAX_BYTES:
             raise resume_identity.IdentityHold("oversize")
@@ -62,10 +76,21 @@ def _resume_payload(candidate_id: int, resume_id: int, candidate: dict, projecte
     if not filename.lower().endswith(".pdf"):
         filename = f"{filename}.pdf"
     return {
+        **_contact_payload(projected),
         "resume_filename": filename[:180],
         "resume_content_base64": base64.b64encode(data).decode("ascii"),
         "resume_sha256": hashlib.sha256(data).hexdigest(),
     }
+
+
+def _contact_payload(projected):
+    wireless = [str(item.get("value") or "").strip()
+                for item in projected.get("phone_contacts") or []
+                if isinstance(item, dict)
+                and str(item.get("kind") or "").casefold() in {"wireless", "mobile"}]
+    return {"emails": list(projected.get("emails") or []),
+            "phones": list(projected.get("phones") or []),
+            "wireless_phones": list(dict.fromkeys(wireless))}
 
 
 def upload_candidate(candidate_id: int, user_id: str, resume_id: int | None = None) -> str:
@@ -86,19 +111,12 @@ def upload_candidate(candidate_id: int, user_id: str, resume_id: int | None = No
         projected.get("emails") or projected.get("phones")
     ):
         return "waiting_for_contact"
-    wireless_phones = [
-        str(item.get("value") or "").strip()
-        for item in projected.get("phone_contacts") or []
-        if isinstance(item, dict)
-        and str(item.get("kind") or "").casefold() in {"wireless", "mobile"}
-    ]
     payload = {
         "candidate_id": str(candidate_id),
-        "name": str(candidate.get("canonical_name") or candidate.get("name") or "").strip(),
+        "name": str((candidate.get("name") if resume_identity.applies(candidate) else None)
+                    or candidate.get("canonical_name") or candidate.get("name") or "").strip(),
         "location": str(candidate.get("location") or "").strip(),
-        "emails": list(projected.get("emails") or []),
-        "phones": list(projected.get("phones") or []),
-        "wireless_phones": list(dict.fromkeys(wireless_phones)),
+        **_contact_payload(projected),
     }
     try:
         if resume_id is not None:

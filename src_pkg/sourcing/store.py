@@ -3605,7 +3605,7 @@ def resume_batch_peers(candidate_id, user_id, destination):
     return peers
 
 
-def _eligible_resumes(connection, ids):
+def _eligible_resumes(connection, ids, *, include_originals=False):
     """One metadata query, including for empty accounts. Never load PDF bytes on lookups."""
     from . import resume_identity
     placeholders = ",".join("?" for _ in ids)
@@ -3629,14 +3629,27 @@ def _eligible_resumes(connection, ids):
                 parsed = json.loads(raw or "{}")
             except (TypeError, ValueError):
                 continue
-            if resume_identity.reason(candidate, parsed):
+            original = bool(isinstance(parsed, dict) and parsed.get("original_only"))
+            if original and include_originals:
+                if (not parsed.get("verified_pdf_sha256")
+                        or parsed["verified_pdf_sha256"] != data["checksum_sha256"]
+                        or resume_identity.document_reason(candidate, parsed)):
+                    continue
+                data["contact_review_required"] = True
+            elif resume_identity.reason(candidate, parsed):
                 continue
+            # 57 expects this flag, or a legacy "_enriched.pdf" suffix.
+            # Only signal an existing cover for a verified, eligible file.
+            data["contact_sheet_embedded"] = bool(
+                not original and parsed.get("contact_sheet_embedded",
+                    str(data["filename"] or "").lower().endswith((" - enriched.pdf", "_enriched.pdf")))
+            )
         yield data
 
 
-def eligible_resumes(candidate_id):
+def eligible_resumes(candidate_id, *, include_originals=False):
     with _conn() as connection:
-        return list(_eligible_resumes(connection, [candidate_id]))
+        return list(_eligible_resumes(connection, [candidate_id], include_originals=include_originals))
 
 
 def list_resumes(candidate_id):

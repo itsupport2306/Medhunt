@@ -220,8 +220,12 @@ def test_location_and_history_do_not_gate_matching_names(sent, dest, recover):
 def test_wrong_or_unreadable_api_name_cannot_supply_contact_page(sent, name):
     cid = candidate("ceipal")
     set_api_record(cid, name)
-    rejected(cid, pdf("Anna Rose Reed"))
-    assert not store.list_resumes(cid) and not store.get_ceipal_delivery(cid, OWNER)
+    original = pdf("Anna Rose Reed")
+    saved = api._store_resume_pdf(cid, "anna.pdf", original, OWNER)
+    assert saved["contact_review_required"] and not saved["contact_sheet_embedded"]
+    assert not store.eligible_resumes(cid) and not store.get_ceipal_delivery(cid, OWNER)
+    assert api.get_resume(cid, saved["id"]).body == original
+    assert not sent
 
 
 @pytest.mark.parametrize("dest", ["nexus", "ceipal"])
@@ -303,3 +307,144 @@ def test_recovery_cannot_use_untrusted_contacts(sent, monkeypatch):
     monkeypatch.setattr(contact_access, "project_candidate", lambda c: dict(c, contacts_trusted=False))
     rejected(b, pdf())
     assert not store.list_resumes(a) and not store.list_resumes(b)
+    assert not sent
+
+
+@pytest.mark.parametrize("dest", ["nexus", "ceipal"])
+def test_original_no_public_link_or_ats(sent, monkeypatch, dest):
+    cid = candidate(dest)
+    set_api_record(cid, "Other Person")
+    marked, _ = resume_enrichment.add_contact_sheet(pdf(), project(store.get_candidate(cid)))
+    monkeypatch.setattr(api.storage, "enabled", lambda: True)
+    monkeypatch.setattr(api.storage, "upload_resume", lambda *a: pytest.fail("published original"))
+    saved = api._store_resume_pdf(cid, "profile.pdf", marked, OWNER)
+    duplicate = api._store_resume_pdf(cid, "profile.pdf", marked, OWNER)
+    assert duplicate["id"] == saved["id"]
+    assert len(store.list_resumes(cid)) == 1 and not store.eligible_resumes(cid)
+    item, = store.eligible_resumes(cid, include_originals=True)
+    assert item["contact_review_required"] and not item["contact_sheet_embedded"]
+    assert not item["public_url"] and item["storage_provider"] == "database"
+    assert not nexus_delivery.queue_latest_resume_if_ready(cid, OWNER)
+    assert not nexus_delivery.process_once() and not ceipal_delivery.process_once()
+    page, = PdfReader(BytesIO(api.get_resume(cid, saved["id"]).body)).pages
+    assert "Anna Reed" in page.extract_text() and "example.test" not in page.extract_text()
+    assert not sent
+
+
+@pytest.mark.parametrize("dest", ["nexus", "ceipal"])
+@pytest.mark.parametrize("channel", ["phone", "email"])
+def test_alias_allows_only_corroborated_contacts(sent, monkeypatch, dest, channel):
+    cid = candidate(dest)
+    set_api_record(cid, "Different Surname")
+    email = f"user{cid}@example.test"
+    phone = "(404) 555-0199"
+    matched, other = (phone, email) if channel == "phone" else (email, phone)
+    captured = []
+    if dest == "ceipal":
+        send = healthboard_auth.medhunt_ceipal_candidate
+        def forward(**kwargs):
+            captured.append(kwargs["candidate"])
+            return send(**kwargs)
+        monkeypatch.setattr(healthboard_auth, "medhunt_ceipal_candidate", forward)
+    else:
+        send = nexus_delivery.nexus_sync.process_delivery
+        def forward(payload, *args, **kwargs):
+            captured.append(payload["candidate"])
+            return send(payload, *args, **kwargs)
+        monkeypatch.setattr(nexus_delivery.nexus_sync, "process_delivery", forward)
+    saved = api._store_resume_pdf(cid, "anna.pdf", pdf(city=matched), OWNER)
+    assert saved["contact_sheet_embedded"]
+    assert api._public_resume(store.eligible_resumes(cid)[0])["contact_sheet_embedded"]
+    worker = ceipal_delivery if dest == "ceipal" else nexus_delivery
+    assert worker.process_once()["status"] in {"uploaded", "succeeded"}
+    assert captured[0]["phones"] == ([phone] if channel == "phone" else [])
+    assert captured[0]["emails"] == ([email] if channel == "email" else [])
+    assert not captured[0].get("wireless_phones") or channel == "phone"
+    for body in (api.get_resume(cid, saved["id"]).body, sent[0][1]):
+        cover, original = PdfReader(BytesIO(body)).pages
+        assert matched in cover.extract_text() and other not in cover.extract_text()
+        assert "Anna Reed" in original.extract_text()
+
+
+@pytest.mark.parametrize("dest", ["nexus", "ceipal"])
+def test_stale_corroboration_does_not_authorize_new_contacts(sent, monkeypatch, dest):
+    cid = candidate(dest)
+    set_api_record(cid, "Other Person")
+    saved = api._store_resume_pdf(cid, "anna.pdf", pdf(city=f"user{cid}@example.test"), OWNER)
+    assert saved["contact_sheet_embedded"]
+    monkeypatch.setattr(contact_access, "project_candidate",
+                        lambda c: dict(project(c), emails=["replacement@example.test"]))
+    worker = ceipal_delivery if dest == "ceipal" else nexus_delivery
+    assert worker.process_once()["status"] in {"review", "failed"}
+    assert not sent
+    assert len(PdfReader(BytesIO(api.get_resume(cid, saved["id"]).body)).pages) == 1
+
+
+@pytest.mark.parametrize("header", ["Reed, Anna", "anna reed", "Anna Reed  (404) 555-0199"])
+def test_formatted_header_without_candidate_guessing(sent, header):
+    cid = candidate("nexus")
+    result = api._store_resume_pdf(cid, "anna.pdf", pdf(header), OWNER)
+    assert result["contact_sheet_embedded"]
+    rejected(cid, pdf("Cooper, Linda"))
+
+
+def test_reference_email_is_not_corroboration(sent):
+    cid = candidate("ceipal")
+    set_api_record(cid, "Other Person")
+    saved = api._store_resume_pdf(cid, "anna.pdf", pdf(company=f"user{cid}@example.test"), OWNER)
+    assert saved["contact_review_required"] and not sent
+
+
+def test_legacy_cover_flag_available_to_unmodified_57(sent):
+    cid = candidate("ceipal")
+    original, parsed = resume_identity.original(pdf(), store.get_candidate(cid))
+    data, _ = resume_enrichment.add_contact_sheet(original, project(store.get_candidate(cid)))
+    store.attach_resume(cid, "anna - enriched.pdf", data, extraction=parsed)
+    assert api._public_resume(store.eligible_resumes(cid)[0])["contact_sheet_embedded"]
+
+
+def test_pdf_font_splits_do_not_relax_other_identity_checks(sent):
+    cid = candidate("ceipal")
+    saved = api._store_resume_pdf(cid, "split.pdf", pdf("An na Re ed"), OWNER)
+    assert saved["contact_sheet_embedded"]
+    assert ceipal_delivery.process_once()["status"] == "uploaded"
+    assert not resume_identity.pdf_name_matches("Anna Reed", "Ann Aree D")
+    assert not resume_identity.pdf_name_matches("Anna Reed", "An na Re ad")
+    assert not resume_identity.pdf_name_matches("Anna Reed", "An na Re ed Jr")
+    assert not resume_identity.names_match("Anna Reed", "An na Re ed")
+
+
+def test_ocr_retries_only_unidentified_first_page(sent, monkeypatch):
+    extract = resume_identity.resume_extraction
+    monkeypatch.setattr(config, "RESUME_OCR_ENABLED", True)
+    monkeypatch.setattr(config, "RESUME_OCR_MIN_PAGE_CHARS", 2)
+    monkeypatch.setattr(extract, "_text_pages", lambda _: ["Summary\n" + "z" * 200, "Linda Cooper"])
+    attempted = []
+    def retry(data, indexes):
+        attempted.append(indexes)
+        return {0: "Anna Reed\nRegistered Nurse"}
+    monkeypatch.setattr(extract, "_ocr_pages", retry)
+    cid = candidate("nexus")
+    result = api._store_resume_pdf(cid, "anna.pdf", pdf(), OWNER)
+    assert result["contact_sheet_embedded"]
+    assert attempted == [[0]]
+
+
+def test_existing_verified_file_goes_to_ceipal_without_recapture(sent):
+    cid = candidate("ceipal")
+    original, parsed = resume_identity.original(pdf(), store.get_candidate(cid))
+    data, _ = resume_enrichment.add_contact_sheet(original, project(store.get_candidate(cid)))
+    store.attach_resume(cid, "anna - enriched.pdf", data, extraction=parsed)
+    actor = {"sub": OWNER, "delivery_targets": {"ceipal": True}}
+    result = {"status": "found", "resume_required": True}
+    api._route_enriched_lookup(cid, result, actor)
+    check_delivery("ceipal", cid, sent)
+    api._route_enriched_lookup(cid, result, actor)
+    assert not ceipal_delivery.process_once() and len(sent) == 1
+
+
+def test_matching_name_does_not_override_conflicting_phone(sent):
+    cid = candidate("nexus")
+    saved = api._store_resume_pdf(cid, "anna.pdf", pdf(city="202-555-0181"), OWNER)
+    assert saved["contact_review_required"]
+    assert not nexus_delivery.process_once() and not sent

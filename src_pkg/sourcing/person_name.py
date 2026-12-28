@@ -223,6 +223,24 @@ def identity_signature(value: str) -> dict:
     }
 
 
+def is_fragmented_name(profile_name: str, pdf_name: str) -> bool:
+    """A PDF font may add gaps inside words. Preserve all letters and boundaries."""
+    profile = identity_signature(profile_name)
+    printed = identity_signature(pdf_name)
+    a, b = profile["tokens"], printed["tokens"]
+    if not (len(profile["first"]) >= 2 and profile["surname"] and len(b) > len(a) >= 2
+            and profile["suffix"] == printed["suffix"] and "".join(a) == "".join(b)):
+        return False
+
+    def boundaries(words):
+        offset = 0
+        for word in words:
+            offset += len(word)
+            yield offset
+
+    return set(boundaries(a)).issubset(boundaries(b))
+
+
 def source_alternate_names(notes: str) -> tuple[str, ...]:
     """Read full alternate names emitted by any supported source adapter.
 

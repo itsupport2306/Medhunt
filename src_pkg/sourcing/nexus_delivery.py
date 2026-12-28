@@ -347,7 +347,13 @@ def process_once() -> dict | None:
         payload["reject_existing"] = True
         document = _resume_bytes(resume)
         try:
-            resume_identity.verify_stored(document, candidate, resume, payload["resume_extraction"])
+            verified = resume_identity.verify_stored(document, candidate, resume, payload["resume_extraction"])
+            if resume_identity.applies(candidate):
+                safe = resume_identity.contact_projection(candidate, verified, payload["candidate"])
+                if (not safe.get("emails") and not safe.get("phones")
+                        and (verified.get("corroborated_only") or not payload.get("nexus_candidate_id"))):
+                    raise resume_identity.IdentityHold("contact_review")
+                payload["candidate"] = safe
         except resume_identity.IdentityHold as exc:
             raise nexus_sync.NexusPermanentError(
                 "Resume identity requires review.", operation="payload_validation",

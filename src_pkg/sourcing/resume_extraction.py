@@ -24,7 +24,7 @@ import time
 from typing import Any, Mapping
 
 from . import config, nexus_taxonomy
-from .person_name import identity_signature, normalize_person_name
+from .person_name import identity_signature, is_fragmented_name, normalize_person_name
 
 
 SCHEMA_VERSION = 2
@@ -464,7 +464,49 @@ def _section_values(lines: list[str], section: str, limit: int = 12) -> list[str
     return _bounded_unique(output, limit)
 
 
-def _fields(text: str, *, header_only=False) -> tuple[dict[str, Any], dict[str, float]]:
+def _identity_header(lines):
+    header = []
+    for line in lines[:12]:
+        if (_key(line.rstrip(":")) in _ALL_HEADINGS
+                or re.match(r"^(?:references?|emergency contact|supervisor|recruiter)\b", line, re.I)):
+            break
+        header.append(line)
+    return header
+
+
+def _header_contacts(lines):
+    # Never corroborate a provider with an employer, reference, or generated cover.
+    text = "\n".join(line for line in lines[:6] if not re.search(
+        r"\b(?:fax|office|reference|manager|supervisor|emergency|recruiter)\b", line, re.I))
+    emails = {m[1].lower() for m in _EMAIL_RE.finditer(text)}
+    phones = {re.sub(r"\D", "", m[0])[-10:] for m in _PHONE_RE.finditer(text)}
+    return {"emails": sorted(emails), "phones": sorted(phones)}
+
+
+def _formatted_header_name(lines):
+    """Handle common PDF layouts without filling a missing name from the lookup."""
+    for line in lines[:1]:
+        line = re.sub(r"^(?:candidate\s+name|name)\s*[:\-]\s*", "", line, flags=re.I)
+        line = _NAME_SEGMENT_SPLIT.split(line)[0].strip()
+        line = re.split(r"\s+(?=(?:phone|mobile|email|tel|cell)\s*[:\-]|\S+@|\(?\d)", line,
+                        maxsplit=1, flags=re.I)[0].strip()
+        # A single surname followed by a comma and a given name.
+        reverse = re.fullmatch(r"([^\W\d_][\w'’-]*),\s*([^\W\d_][\w'’-]*(?:\s+[^\W\d_]\.?)?)", line)
+        if reverse and not _CREDENTIAL_RE.fullmatch(reverse[2]) and reverse[2].upper() not in _US_CODES:
+            line = f"{reverse[2]} {reverse[1]}"
+        if line.islower():
+            line = line.title()
+        if _header_name(line) and not _CREDENTIAL_RE.search(line):
+            return _split_name(line), 0.91
+    return {}, 0.0
+
+
+def _header_identity(lines):
+    fields, score = _formatted_header_name(lines)
+    return (fields, score) if fields else _name(lines)
+
+
+def _fields(text: str, *, header_only=False, first_page=None) -> tuple[dict[str, Any], dict[str, float]]:
     lines = _bounded_unique((_clean(line) for line in text.splitlines()), limit=1500)
     values: dict[str, Any] = {}
     confidence: dict[str, float] = {}
@@ -472,12 +514,10 @@ def _fields(text: str, *, header_only=False) -> tuple[dict[str, Any], dict[str, 
     identity_lines = lines
     if header_only:
         # An employer's city (or a reference's name) is not the applicant's.
-        identity_lines = []
-        for line in lines[:12]:
-            if _key(line.rstrip(":")) in _ALL_HEADINGS:
-                break
-            identity_lines.append(line)
-    parsed_name, name_confidence = _name(identity_lines)
+        identity_lines = _identity_header(lines) if first_page is None else first_page
+        parsed_name, name_confidence = _header_identity(identity_lines)
+    else:
+        parsed_name, name_confidence = _name(identity_lines)
     values.update(parsed_name)
     if parsed_name:
         confidence.update({key: name_confidence for key in parsed_name})
@@ -599,7 +639,8 @@ def profile_specialties(text: str) -> list[str]:
 def _same_identity(left: str, right: str) -> bool:
     a = identity_signature(left)
     b = identity_signature(right)
-    return bool(a.get("first") and a.get("first") == b.get("first") and a.get("surname") == b.get("surname"))
+    return bool(a.get("first") and a.get("first") == b.get("first")
+                and a.get("surname") == b.get("surname")) or is_fragmented_name(left, right)
 
 
 def _candidate_location(candidate: Mapping[str, Any]) -> _Location:
@@ -706,7 +747,29 @@ def extract(data: bytes, candidate: Mapping[str, Any] | None = None, *,
     try:
         if require_identity and "medhunt candidate contact" in " ".join(text.casefold().split()):
             return base
-        fields, confidence = _fields(text, header_only=require_identity)
+        header = None
+        if require_identity and combined:
+            # Bind identity to page one. A later page may contain a reference.
+            header = _identity_header(_bounded_unique(combined[0].splitlines(), limit=12))
+            if config.RESUME_OCR_ENABLED and 0 not in sparse and not _header_identity(header)[0]:
+                try:
+                    retry = _ocr_pages(data, [0]).get(0)
+                except Exception:
+                    retry = None
+                if retry:
+                    if "medhunt candidate contact" in " ".join(retry.casefold().split()):
+                        return base
+                    header = _identity_header(_bounded_unique(retry.splitlines(), limit=12))
+                    base["pages_ocr"] += 1
+                    base["source"] = "mixed"
+            base["header_contacts"] = _header_contacts(header)
+        fields, confidence = _fields(text, header_only=require_identity, first_page=header)
+        # A fragment like "An" can otherwise be mistaken for a stop word.
+        # Retain the printed evidence, never substitute the requested name.
+        if header and is_fragmented_name((candidate or {}).get("name"), header[0]):
+            split = _split_name(header[0])
+            fields.update(split)
+            confidence.update({k: 0.91 for k in split})
         accepted, conflicts = _accepted(fields, confidence, candidate or {})
     except Exception:
         return base
