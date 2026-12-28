@@ -65,7 +65,7 @@ async def lifespan(_app: FastAPI):
         nexus_delivery.stop()
 
 
-APP_VERSION = "3.37.28"
+APP_VERSION = "3.37.29"
 
 app = FastAPI(
     title="Medhunt Sourcing Assistant",
@@ -691,7 +691,7 @@ def _diagnostic_delivery_item(row: dict, destination: str, now: float) -> dict:
     created = float(row.get("created") or 0)
     updated = float(row.get("updated") or created)
     status = str(row.get("status") or "")
-    active = status in {"pending", "retry", "processing", "writing"}
+    active = status in {"pending", "retry", "processing", "writing", "halo_pending"}
     error = str(row.get("last_error") or "")
     if destination == "ceipal":
         try:
@@ -776,7 +776,7 @@ def _diagnostic_api_item(row: dict, now: float) -> dict:
 
 def _diagnostic_sample_stats(items: list[dict], success: set[str]) -> dict:
     completed = [item for item in items if item["status"] not in
-                 {"queued", "retry", "processing", "pending", "writing", "active"}]
+                 {"queued", "retry", "processing", "pending", "writing", "halo_pending", "active"}]
     durations = sorted(float(item["elapsed_seconds"]) for item in completed)
     return {
         "sample_size": len(items),
@@ -806,7 +806,8 @@ def diagnostics_overview(limit: int = 50):
             "lookup_queued": sum(active["lookups"].get(status, 0) for status in
                                  ("queued", "retry", "experimental_queued", "experimental_retry")),
             "ceipal": active["ceipal"].get("processing", 0) + active["ceipal"].get("writing", 0),
-            "ceipal_queued": active["ceipal"].get("pending", 0),
+            "ceipal_queued": active["ceipal"].get("pending", 0) + active["ceipal"].get("halo_pending", 0),
+            "ceipal_awaiting_halo": active["ceipal"].get("halo_pending", 0),
             "nexus": active["nexus"].get("processing", 0) + active["nexus"].get("writing", 0),
             "nexus_queued": active["nexus"].get("pending", 0) + active["nexus"].get("retry", 0),
             "hub_http_calls": active["hub_http_calls"],

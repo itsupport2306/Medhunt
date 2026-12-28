@@ -187,3 +187,18 @@ def test_diagnostics_http_public_summary_private_detail(monkeypatch):
                 "/diagnostics/lookups/1", headers={"X-HealthBoard-Extension-Token": "recruiter"},
             )).status_code == 403
     asyncio.run(check())
+
+
+def test_ceipal_awaiting_receipt_is_visible_and_not_complete():
+    store.reset()
+    cid = store.add_candidate("Test User", "Boston, MA")
+    store.set_candidate_ats_route(cid, "test-user", "ceipal")
+    store.enqueue_ceipal_delivery(cid, 1, "test-user")
+    row = store.claim_ceipal_delivery()
+    assert store.mark_ceipal_delivery_writing(row["id"], row["lease_until"])
+    assert store.finish_ceipal_delivery(row["id"], row["lease_until"], "halo_pending")
+    snapshot = store.diagnostics_activity_snapshot(limit=5)
+    assert snapshot["active"]["ceipal"] == {"halo_pending": 1}
+    item = api._diagnostic_delivery_item(snapshot["ceipal"][0], "ceipal", row["created"] + 100)
+    assert item["elapsed_seconds"] == 100
+    assert api._diagnostic_sample_stats([item], {"uploaded"})["completed"] == 0

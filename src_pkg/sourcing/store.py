@@ -3282,7 +3282,7 @@ def diagnostics_activity_snapshot(limit: int = 50) -> dict:
                FROM ceipal_resume_deliveries d
                LEFT JOIN medhunt_ats_routes r ON r.candidate_id=d.candidate_id
                     AND r.user_id=d.user_id
-               ORDER BY CASE WHEN d.status IN ('pending','processing','writing')
+               ORDER BY CASE WHEN d.status IN ('pending','processing','writing','halo_pending')
                              THEN 0 ELSE 1 END,d.id DESC LIMIT ?""", (count,),
         ).fetchall()
         nexus = connection.execute(
@@ -3308,7 +3308,7 @@ def diagnostics_activity_snapshot(limit: int = 50) -> dict:
         ).fetchall()
         ceipal_counts = connection.execute(
             """SELECT status,COUNT(*) AS jobs FROM ceipal_resume_deliveries
-               WHERE status IN ('pending','processing','writing') GROUP BY status""",
+               WHERE status IN ('pending','processing','writing','halo_pending') GROUP BY status""",
         ).fetchall()
         nexus_counts = connection.execute(
             """SELECT status,COUNT(*) AS jobs FROM nexus_deliveries
