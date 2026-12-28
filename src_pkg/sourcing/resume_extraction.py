@@ -746,6 +746,7 @@ def extract(data: bytes, candidate: Mapping[str, Any] | None = None, *,
         return base
     try:
         if require_identity and "medhunt candidate contact" in " ".join(text.casefold().split()):
+            base["generated_cover"] = True
             return base
         header = None
         if require_identity and combined:
@@ -758,6 +759,7 @@ def extract(data: bytes, candidate: Mapping[str, Any] | None = None, *,
                     retry = None
                 if retry:
                     if "medhunt candidate contact" in " ".join(retry.casefold().split()):
+                        base["generated_cover"] = True
                         return base
                     header = _identity_header(_bounded_unique(retry.splitlines(), limit=12))
                     base["pages_ocr"] += 1

@@ -65,7 +65,7 @@ async def lifespan(_app: FastAPI):
         nexus_delivery.stop()
 
 
-APP_VERSION = "3.37.25"
+APP_VERSION = "3.37.26"
 
 app = FastAPI(
     title="Medhunt Sourcing Assistant",
@@ -1882,6 +1882,7 @@ def _store_resume_pdf(cid: int, filename: str, data: bytes, user_id: str = "loca
     if not candidate:
         raise HTTPException(404, "candidate not found")
     try:
+        peer_ids = ()
         if profile is not None:
             _validate_resume_profile(candidate, profile)
         if resume_identity.applies(candidate):
@@ -1889,7 +1890,13 @@ def _store_resume_pdf(cid: int, filename: str, data: bytes, user_id: str = "loca
             problem = resume_identity.document_reason(candidate, extraction)
             if problem == "name" and _recover_batch_resume(candidate, user_id, data, extraction):
                 problem = "recovered_for_batch_peer"
-            if problem:
+            if problem == "unreadable":
+                peers = store.recent_capture_peers(cid, user_id, hashlib.sha256(data).hexdigest())
+                peer_ids = tuple(p["id"] for p in peers)
+                resume_identity.bind_capture(candidate, data, extraction, peers)
+                logging.getLogger("medhunt.resume").info(
+                    "Resume name unavailable, using Indeed profile candidate_id=%s", cid)
+            elif problem:
                 # The extension binds a successful response to the requested ID.
                 # Never return the corrected file or a peer ID to that request.
                 raise resume_identity.IdentityHold(problem)
@@ -1897,7 +1904,8 @@ def _store_resume_pdf(cid: int, filename: str, data: bytes, user_id: str = "loca
             extraction = resume_extraction.extract(data, candidate)
         if profile is not None:
             candidate = _merge_resume_profile(cid, candidate, profile, extraction)
-        return _save_checked_resume(candidate, filename, data, user_id, extraction)
+        return _save_checked_resume(candidate, filename, data, user_id, extraction,
+                                    peer_ids=peer_ids)
     except resume_identity.IdentityHold as exc:
         logging.getLogger("medhunt.resume").warning(
             "Resume withheld candidate_id=%s reason=%s", cid, exc,
@@ -1918,7 +1926,7 @@ def _recover_batch_resume(candidate, user_id, data, extraction):
     if not target or any(target.get(k) != peer.get(k) for k in
                          ("source", "source_id", "name")):
         return False
-    if not resume_identity.api_name(target):
+    if not (target.get("verification") or {}).get("source"):
         return False
     if ats_routing.stored(target, user_id)["destination"] != destination:
         return False
@@ -1927,7 +1935,7 @@ def _recover_batch_resume(candidate, user_id, data, extraction):
     return True
 
 
-def _save_checked_resume(candidate, filename, data, user_id, extraction):
+def _save_checked_resume(candidate, filename, data, user_id, extraction, *, peer_ids=()):
     cid = int(candidate["id"])
     recovered = "recovered_from_candidate_id" in extraction
     problem = resume_identity.document_reason(candidate, extraction)
@@ -1935,11 +1943,11 @@ def _save_checked_resume(candidate, filename, data, user_id, extraction):
         raise resume_identity.IdentityHold(problem)
     contactable = contact_access.project_candidate(candidate)
     if resume_identity.applies(candidate):
-        conflict = resume_identity.contact_conflict(candidate, extraction)
+        extraction["original_sha256"] = hashlib.sha256(data).hexdigest()
         contactable = resume_identity.contact_projection(candidate, extraction, contactable)
-        if conflict:
+        if any((extraction.get("header_contacts") or {}).values()):
             extraction["corroborated_only"] = True
-        if (conflict or any((extraction.get("header_contacts") or {}).values())) and not (
+        if extraction.get("corroborated_only") and not (
             contactable.get("contacts_trusted") is True
             and (contactable.get("phones") or contactable.get("emails"))
         ):
@@ -1951,7 +1959,7 @@ def _save_checked_resume(candidate, filename, data, user_id, extraction):
             extraction.update(original_only=True, contact_sheet_embedded=False,
                               verified_pdf_sha256=digest)
             saved = store.attach_resume(cid, "resume.pdf", data, checksum_sha256=digest,
-                                        extraction=extraction, requested_by=user_id)
+                                        extraction=extraction, requested_by=user_id, peer_ids=peer_ids)
             logging.getLogger("medhunt.resume").info(
                 "Original saved for contact review candidate_id=%s", cid)
             return {**saved, "contacts_saved": False, "contact_sheet_embedded": False,
@@ -2034,6 +2042,7 @@ def _save_checked_resume(candidate, filename, data, user_id, extraction):
             requested_by=user_id,
             extraction=extraction,
             require_empty=recovered,
+            peer_ids=peer_ids,
             tenant_nexus_enabled=nexus_contact_ready,
             **uploaded,
         )
@@ -2044,6 +2053,7 @@ def _save_checked_resume(candidate, filename, data, user_id, extraction):
             requested_by=user_id,
             extraction=extraction,
             require_empty=recovered,
+            peer_ids=peer_ids,
             tenant_nexus_enabled=nexus_contact_ready,
         )
     if destination == "ceipal":
@@ -2098,6 +2108,8 @@ def _merge_resume_profile(cid: int, candidate: dict, profile: ProfileImportIn, e
         updates["source_url"] = row["source_url"]
     if row.get("source_id") and not str(candidate.get("source_id") or "").strip():
         updates["source_id"] = row["source_id"]
+        if extraction.get("name_unconfirmed"):
+            extraction["capture_binding"]["source_id"] = row["source_id"]
     problem = resume_identity.document_reason({**candidate, **updates}, extraction)
     if problem:
         raise resume_identity.IdentityHold(problem)

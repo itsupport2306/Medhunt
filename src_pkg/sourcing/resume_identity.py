@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+from io import BytesIO
 
 from . import config, person_name, resume_enrichment, resume_extraction
 
@@ -39,8 +40,8 @@ def pdf_name_matches(profile_name, pdf_name):
     return names_match(profile_name, pdf_name) or person_name.is_fragmented_name(profile_name, pdf_name)
 
 
-def document_reason(candidate, parsed):
-    """The source PDF must belong to the Indeed profile, independent of enrichment."""
+def _name_reason(candidate, parsed):
+    """Evaluate only the original header against the selected Indeed profile."""
     if not applies(candidate):
         return ""
     if not isinstance(parsed, dict) or parsed.get("status") != "extracted":
@@ -60,16 +61,45 @@ def document_reason(candidate, parsed):
     return ""
 
 
-def contact_conflict(candidate, parsed):
-    # A missing middle name on the profile cannot bridge two opposing middle
-    # names on the PDF and the API result. Compare all three pairs directly.
-    contact = api_name(candidate)
-    if contact is None:
-        return False
-    name = candidate.get("name")
-    printed = parsed["fields"]["full_name"]
-    return not names_match(contact, name) or not (
-        names_match(contact, printed) or person_name.is_fragmented_name(name, printed))
+def _binding(candidate):
+    return {"id": int(candidate["id"]), "name": candidate.get("name") or "",
+            "source_id": candidate.get("source_id") or ""}
+
+
+def bind_capture(candidate, raw, parsed, peers):
+    """Allow a fresh, usable PDF without a reliable name, never a legacy file by default."""
+    from pypdf import PdfReader
+
+    if _name_reason(candidate, parsed) != "unreadable":
+        raise IdentityHold("name")
+    try:
+        reader = PdfReader(BytesIO(raw), strict=False)
+        if reader.is_encrypted or not reader.pages or not any(
+            page.get("/Contents") for page in reader.pages
+        ):
+            raise IdentityHold("invalid_pdf")
+    except IdentityHold:
+        raise
+    except Exception as exc:
+        raise IdentityHold("invalid_pdf") from exc
+    if parsed.get("generated_cover") or parsed.get("foreign_cover"):
+        raise IdentityHold("invalid_cover")
+    # A weak OCR reading cannot authorize a reassignment to a peer.
+    printed = (parsed.get("fields") or {}).get("full_name")
+    if printed and not pdf_name_matches(candidate.get("name"), printed) and any(
+        pdf_name_matches(peer["name"], printed) for peer in peers
+    ):
+        raise IdentityHold("possible_batch_peer")
+    parsed["capture_binding"] = _binding(candidate)
+    parsed["name_unconfirmed"] = True
+
+
+def document_reason(candidate, parsed):
+    problem = _name_reason(candidate, parsed)
+    if problem == "unreadable" and isinstance(parsed, dict) and parsed.get("name_unconfirmed"):
+        if candidate.get("id") and parsed.get("capture_binding") == _binding(candidate):
+            return ""
+    return problem
 
 
 def reason(candidate, parsed):
@@ -79,24 +109,18 @@ def reason(candidate, parsed):
         return problem
     if parsed.get("original_only"):
         return "contact_review"
-    if contact_conflict(candidate, parsed) and not parsed.get("corroborated_only"):
-        return "api_name"
     return ""
 
 
 def contact_projection(candidate, parsed, projected):
-    """Restrict a trusted, DNC-filtered projection to evidence on the original PDF.
-
-    A different provider name never authorizes a whole record. Re-intersect
-    on every use so a later lookup cannot replace an approved phone/email.
-    """
+    """Use this candidate's allowed contacts, respecting explicit header evidence."""
     if not applies(candidate):
         return projected
     if document_reason(candidate, parsed):
         raise IdentityHold("document_identity")
     from .store import contact_key
     header = parsed.get("header_contacts") or {}
-    strict = bool(contact_conflict(candidate, parsed) or parsed.get("corroborated_only"))
+    strict = bool(parsed.get("corroborated_only"))
     if not strict and not any(header.values()):
         return projected
     allowed = dict(projected)
@@ -117,15 +141,13 @@ def contact_projection(candidate, parsed, projected):
 
 
 def recovery_target(peers, parsed):
-    """Only consider a unique batch member with a matching API result."""
+    """Only consider a unique eligible Indeed profile in the same batch."""
     fields = parsed["fields"]
     matches = [p for p in peers if pdf_name_matches(p["name"], fields["full_name"])]
     if len(matches) != 1:
         return None
     target = matches[0]
     if not target["eligible"] or not target.get("source_id"):
-        return None
-    if not api_name(target):
         return None
     # Recompute accepted fields for the correct profile, without re-running OCR.
     accepted, conflicts = resume_extraction._accepted(fields, parsed["confidence"], target)
@@ -146,6 +168,11 @@ def original(data, candidate):
     except resume_enrichment.ContactSheetRefreshError as exc:
         raise IdentityHold("invalid_cover") from exc
     parsed = resume_extraction.extract(raw, candidate, require_identity=True)
+    if stripped and _name_reason(candidate, parsed) == "unreadable":
+        from pypdf import PdfReader
+        marked = (PdfReader(BytesIO(data)).metadata or {}).get("/RadixsolCandidateId")
+        if not marked or str(marked) != str(candidate.get("id")):
+            parsed["foreign_cover"] = True
     return raw, parsed
 
 

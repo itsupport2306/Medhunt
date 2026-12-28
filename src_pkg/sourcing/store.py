@@ -3455,6 +3455,44 @@ def get_resume_extraction(resume_id, candidate_id=None):
     return result
 
 
+def _check_batch_pdf(connection, peer_ids, digest):
+    if not peer_ids or not digest:
+        return
+    slots = ",".join("?" for _ in peer_ids)
+    if connection.execute(
+        f"""SELECT 1 FROM resume_extractions WHERE candidate_id IN ({slots})
+            AND extraction LIKE ? LIMIT 1""",
+        (*peer_ids, f'%"original_sha256":"{digest}"%'),
+    ).fetchone():
+        from .resume_identity import IdentityHold
+        raise IdentityHold("duplicate_batch_pdf")
+
+
+def recent_capture_peers(candidate_id, user_id, digest):
+    """Find evidence against a duplicate, never use this list for reassignment.
+
+    A recruiter may retry the same profile in several batches. Check all of
+    those batches even though none alone can authorize automatic recovery.
+    """
+    if not user_id or user_id == "local":
+        return []
+    with _conn() as connection:
+        rows = connection.execute(
+            """SELECT DISTINCT c.id,c.name FROM contact_lookup_queue anchor
+               JOIN contact_lookup_queue peer ON peer.run_id=anchor.run_id
+                 AND peer.requested_by=anchor.requested_by AND peer.job_source=anchor.job_source
+                 AND peer.created BETWEEN anchor.created-300 AND anchor.created+300
+               JOIN candidates c ON c.id=peer.candidate_id
+               WHERE anchor.candidate_id=? AND anchor.requested_by=? AND anchor.created>=?
+                 AND anchor.run_id<>'' AND anchor.status='succeeded'
+                 AND anchor.job_source IN ('extension','experimental_extension','apify_extension','apify_primary')
+                 AND peer.candidate_id<>anchor.candidate_id AND LOWER(c.source)='indeed'""",
+            (candidate_id, user_id, time.time() - 3600),
+        ).fetchall()
+        _check_batch_pdf(connection, [p["id"] for p in rows], digest)
+    return [dict(row) for row in rows]
+
+
 def attach_resume(
     candidate_id,
     filename,
@@ -3472,6 +3510,7 @@ def attach_resume(
     requested_by="",
     extraction=None,
     require_empty=False,
+    peer_ids=(),
     tenant_nexus_enabled=False,
 ):
     if not get_candidate(candidate_id):
@@ -3492,12 +3531,21 @@ def attach_resume(
             # This upsert is the transaction's first write. It serializes
             # identical captures for one candidate on SQLite and PostgreSQL,
             # closing the prior checksum check-then-insert race.
+            # SQLite already serializes writers. On Postgres serialize only
+            # simultaneous captures of the same original, across candidates.
+            if peer_ids and connection.postgres:
+                connection.execute(
+                    "SELECT pg_advisory_xact_lock(?)",
+                    (int(extraction["original_sha256"][:15], 16),),
+                )
             connection.execute(
                 """INSERT INTO resume_capture_locks(candidate_id,touched)
                    VALUES(?,?) ON CONFLICT(candidate_id) DO UPDATE
                    SET touched=excluded.touched""",
                 (int(candidate_id), now),
             )
+            if peer_ids:
+                _check_batch_pdf(connection, peer_ids, extraction["original_sha256"])
             if require_empty and connection.execute(
                 "SELECT 1 FROM resumes WHERE candidate_id=? LIMIT 1", (candidate_id,),
             ).fetchone():
@@ -3612,7 +3660,7 @@ def _eligible_resumes(connection, ids, *, include_originals=False):
     rows = connection.execute(
         f"""SELECT r.id,r.candidate_id,r.filename,r.mime_type,r.size,r.storage_provider,
                    r.object_key,r.bucket,r.public_url,r.checksum_sha256,r.etag,r.created,
-                   c.source,c.name,c.verification,x.extraction
+                   c.source,c.name,c.source_id,c.verification,x.extraction
             FROM resumes r JOIN candidates c ON c.id=r.candidate_id
             LEFT JOIN resume_extractions x ON x.resume_id=r.id AND x.candidate_id=r.candidate_id
                 AND LOWER(TRIM(c.source))='indeed'
@@ -3621,7 +3669,8 @@ def _eligible_resumes(connection, ids, *, include_originals=False):
     )
     for row in rows:
         data = dict(row)
-        candidate = {key: data.pop(key) for key in ("source", "name", "verification")}
+        candidate = {key: data.pop(key) for key in ("source", "name", "source_id", "verification")}
+        candidate["id"] = data["candidate_id"]
         raw = data.pop("extraction")
         if resume_identity.applies(candidate):
             try:
@@ -3630,6 +3679,10 @@ def _eligible_resumes(connection, ids, *, include_originals=False):
             except (TypeError, ValueError):
                 continue
             original = bool(isinstance(parsed, dict) and parsed.get("original_only"))
+            if isinstance(parsed, dict) and parsed.get("name_unconfirmed") and (
+                not parsed.get("verified_pdf_sha256") or parsed["verified_pdf_sha256"] != data["checksum_sha256"]
+            ):
+                continue
             if original and include_originals:
                 if (not parsed.get("verified_pdf_sha256")
                         or parsed["verified_pdf_sha256"] != data["checksum_sha256"]

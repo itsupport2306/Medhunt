@@ -116,7 +116,8 @@ def test_queue_to_ats(pilot, destination, email, monkeypatch):
     assert contact_access.project_candidate(saved)["contacts_trusted"]
     assert contact_access.project_candidate(saved)["contact_source"] == adapter.SOURCE
     parsed = {"status": "extracted", "fields": {"full_name": "Alice K Example"}, "confidence": {"full_name": 1}}
-    assert resume_identity.reason(saved, parsed) == "api_name"
+    # The API's middle initial does not determine who owns an Indeed PDF.
+    assert not resume_identity.reason(saved, parsed)
     parsed["fields"]["full_name"] = "Alice J Example"
     assert not resume_identity.reason(saved, parsed)
     assert not quick_sourcer_client.cached_candidate_lookup(cid, saved)
