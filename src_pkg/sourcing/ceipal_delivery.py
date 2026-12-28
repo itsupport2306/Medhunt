@@ -230,6 +230,10 @@ def reconcile_receipts():
             continue
         receipt = {key: item[key] for key in ("delivery_id", "state", "applicant_id", "checked",
                                               "resume_submitted") if key in item}
+        if status == "halo_pending" and row["status"] == status and receipt == row["receipt"]:
+            # The read lease already schedules another check. Don't rewrite
+            # the same route and delivery on every poll of the backlog.
+            continue
         changed += int(store.save_ceipal_receipt(row, status, receipt, error))
     return changed
 

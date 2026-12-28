@@ -1105,7 +1105,8 @@ def pending_ceipal_receipts():
                JOIN medhunt_ats_routes r ON r.candidate_id=d.candidate_id AND r.user_id=d.user_id
                JOIN resumes p ON p.id=d.resume_id AND p.candidate_id=d.candidate_id
                WHERE r.destination='ceipal' AND d.status IN ('halo_pending','indeterminate')
-                 AND d.lease_until<=? AND d.last_error=''
+                 AND d.lease_until<=? AND (d.last_error='' OR
+                      d.last_error='CEIPAL request outcome unknown after worker interruption')
                ORDER BY d.lease_until, d.id""", (time.time(),))
         output = []
         for item in rows:

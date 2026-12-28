@@ -5293,3 +5293,28 @@ def test_ceipal_legacy_receipts_are_scoped_and_never_replayed(monkeypatch):
     assert [store.get_ceipal_delivery(c, "r")["status"] for c in cids] == [
         "uploaded", "already_in_ceipal", "halo_pending", *(["indeterminate"] * 5)]
     assert ceipal_delivery.process_once() is None
+
+
+def test_ceipal_interruption_can_only_recover_exact_receipt(monkeypatch):
+    store.reset()
+    cid = store.add_candidate("Jane Smith", "Boston, MA", source="indeed")
+    store.set_candidate_ats_route(cid, "r", "ceipal", {"ceipal_upload":{"state":"queued"}})
+    resume = store.attach_resume(cid, "jane.pdf", _readable_resume("Jane Smith"))
+    store.enqueue_ceipal_delivery(cid, resume["id"], "r")
+    row = store.claim_ceipal_delivery()
+    assert store.mark_ceipal_delivery_writing(row["id"], row["lease_until"])
+    with store._conn() as conn:
+        conn.execute("UPDATE ceipal_resume_deliveries SET lease_until=0 WHERE id=?", (row["id"],))
+    assert ceipal_delivery.process_once() is None
+    assert store.get_ceipal_delivery(cid, "r")["status"] == "indeterminate"
+    monkeypatch.setattr(healthboard_auth, "medhunt_ceipal_candidate", lambda **kw: pytest.fail("unexpected POST"))
+    monkeypatch.setattr(healthboard_auth, "ceipal_receipts", lambda items: [])
+    assert ceipal_delivery.reconcile_receipts() == 0
+    assert ceipal_delivery.process_once() is None
+    with store._conn() as conn:
+        conn.execute("UPDATE ceipal_resume_deliveries SET lease_until=0 WHERE id=?", (row["id"],))
+    monkeypatch.setattr(healthboard_auth, "ceipal_receipts", lambda items: [
+        {**items[0], "delivery_id":"unique", "state":"queued", "created":row["created"]}])
+    assert ceipal_delivery.reconcile_receipts() == 1
+    assert store.get_ceipal_delivery(cid, "r")["status"] == "halo_pending"
+    assert ceipal_delivery.process_once() is None
