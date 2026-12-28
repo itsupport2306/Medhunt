@@ -19,7 +19,14 @@ from . import config
 
 PIPELINE_STAGES = ["new", "enriched", "contacted", "replied", "submitted", "rejected"]
 
-_SQLITE_SCHEMA = """
+APIFY_MAX_RUNS = 25
+# Leases survive worker restarts and gaps between polls. Allow for the 120s
+# actor timeout, network delays and a grace period after ambiguous submissions.
+_APIFY_LEASE_SECONDS = 210
+_APIFY_SCHEMA = """CREATE TABLE IF NOT EXISTS apify_run_slots(
+  owner TEXT PRIMARY KEY, run_id TEXT UNIQUE, expires DOUBLE PRECISION NOT NULL)"""
+
+_SQLITE_SCHEMA = _APIFY_SCHEMA + """;
 CREATE TABLE IF NOT EXISTS users(
   id INTEGER PRIMARY KEY AUTOINCREMENT, auth0_sub TEXT UNIQUE NOT NULL,
   email TEXT DEFAULT '', name TEXT DEFAULT '', created REAL, updated REAL);
@@ -211,6 +218,7 @@ CREATE INDEX IF NOT EXISTS idx_sms_messages_conversation
 """
 
 _POSTGRES_SCHEMA = (
+    _APIFY_SCHEMA,
     """CREATE TABLE IF NOT EXISTS users(
          id BIGSERIAL PRIMARY KEY, auth0_sub TEXT UNIQUE NOT NULL,
          email TEXT DEFAULT '', name TEXT DEFAULT '', created DOUBLE PRECISION,
@@ -519,7 +527,7 @@ _POSTGRES_REQUIRED_TABLES = (
     "users", "enrichment_events", "jobs", "candidates", "outreach", "talent_pools", "talent_pool_members",
     "campaigns", "campaign_members", "dnc", "resumes", "resume_extractions",
     "provider_lookups", "lookup_runs", "lookup_run_items", "api_request_activity",
-    "contact_lookup_queue", "contact_lookup_controls",
+    "contact_lookup_queue", "contact_lookup_controls", "apify_run_slots",
     "nexus_candidate_links", "nexus_candidate_checks", "resume_capture_locks", "nexus_deliveries", "ceipal_resume_deliveries",
     "watcher_email_deliveries",
     "sms_consents", "sms_conversations", "sms_messages", "sms_webhook_events",
@@ -3099,16 +3107,19 @@ def set_contact_lookup_paused(requested_by: str, paused: bool) -> dict:
     return {"paused": bool(paused), "updated": now}
 
 
-def defer_contact_lookup_job(job_id: int, reason: str = "user_paused") -> None:
+def defer_contact_lookup_job(job_id: int, reason: str = "user_paused", *,
+                             retry_at: float = 0, state: dict | None = None) -> None:
+    """Undo a claim only when work is known not to have started."""
     with _conn() as connection:
         connection.execute(
             """UPDATE contact_lookup_queue
                SET status=CASE WHEN job_source IN ('experimental_extension','apify_extension','apify_primary')
                                THEN 'experimental_queued' ELSE 'queued' END,
                    attempts=CASE WHEN attempts>0 THEN attempts-1 ELSE 0 END,
-                   next_attempt_at=0,lease_until=0,last_error=?,updated=?
+                   next_attempt_at=?,result=COALESCE(?,result),lease_until=0,last_error=?,updated=?
                WHERE id=? AND status IN ('processing','experimental_processing')""",
-            (str(reason or "")[:1000], time.time(), int(job_id)),
+            (retry_at, json.dumps(state, separators=(",", ":")) if state is not None else None,
+             str(reason or "")[:1000], time.time(), int(job_id)),
         )
 
 
@@ -3262,6 +3273,41 @@ def diagnostics_activity_snapshot(limit: int = 50) -> dict:
     }
 
 
+def reserve_apify_run(owner: str) -> bool:
+    """Serialize admission across web and queue processes, never network I/O."""
+    with _conn() as connection, connection.transaction():
+        if connection.postgres:
+            connection.execute("SELECT pg_advisory_xact_lock(hashtext(?))", ("medhunt-apify-admission",))
+        now = time.time()
+        # The first write also acquires the SQLite transaction's writer lock.
+        connection.execute("DELETE FROM apify_run_slots WHERE expires<=?", (now,))
+        return connection.execute(
+            """INSERT INTO apify_run_slots(owner,expires)
+               SELECT ?,? WHERE (SELECT COUNT(*) FROM apify_run_slots) < ?""",
+            (owner, now + _APIFY_LEASE_SECONDS, APIFY_MAX_RUNS),
+        ).rowcount == 1
+
+
+def bind_apify_run(owner: str, run_id: str) -> None:
+    with _conn() as connection:
+        connection.execute("UPDATE apify_run_slots SET run_id=?,expires=? WHERE owner=?",
+                           (run_id, time.time() + _APIFY_LEASE_SECONDS, owner))
+
+
+def cancel_apify_reservation(owner: str) -> None:
+    with _conn() as connection:
+        connection.execute("DELETE FROM apify_run_slots WHERE owner=? AND run_id IS NULL", (owner,))
+
+
+def update_apify_run(run_id: str, *, terminal: bool) -> None:
+    with _conn() as connection:
+        if terminal:
+            connection.execute("DELETE FROM apify_run_slots WHERE run_id=?", (run_id,))
+        else:
+            connection.execute("UPDATE apify_run_slots SET expires=? WHERE run_id=?",
+                               (time.time() + _APIFY_LEASE_SECONDS, run_id))
+
+
 def claim_contact_lookup_jobs(
     limit: int, lease_seconds: float = 210.0,
 ) -> list[dict]:
@@ -3289,11 +3335,15 @@ def claim_contact_lookup_jobs(
                      AND lease_until<=?""",
                 (now, now, now),
             )
-            active_count = _scalar(connection.execute(
-                """SELECT COUNT(*) FROM contact_lookup_queue
+            active = connection.execute(
+                """SELECT COUNT(*) AS jobs,
+                          (SELECT COUNT(*) FROM apify_run_slots WHERE expires>?) AS apify_runs
+                   FROM contact_lookup_queue
                    WHERE status IN ('processing','experimental_processing')
-                     AND lease_until>?""", (now,),
-            )) or 0
+                     AND lease_until>?""", (now, now),
+            ).fetchone()
+            active_count = active["jobs"]
+            available = max(0, APIFY_MAX_RUNS - active["apify_runs"])
             if int(active_count) >= concurrency_limit:
                 return []
             capacity = min(requested, concurrency_limit - int(active_count))
@@ -3313,9 +3363,25 @@ def claim_contact_lookup_jobs(
                      AND (q0.status IN ('queued','retry') OR
                           (q0.job_source IN ('experimental_extension','apify_extension','apify_primary') AND
                            q0.status IN ('experimental_queued','experimental_retry')))
-                   ORDER BY q0.priority DESC,q0.created,q0.id LIMIT ?""",
-                (now, capacity),
+                     AND (q0.job_source NOT IN ('apify_extension','apify_primary')
+                          OR q0.attempts>0
+                          OR ?>0)
+                   ORDER BY q0.priority DESC,
+                            CASE WHEN q0.job_source IN ('apify_extension','apify_primary')
+                                       AND q0.attempts>0 THEN 0 ELSE 1 END,
+                            q0.created,q0.id LIMIT ?""",
+                (now, available, capacity),
             ).fetchall()
+            # Avoid dispatching a large backlog just to send it back to the
+            # queue. reserve_apify_run is still authoritative if callers race.
+            eligible = []
+            for row in extension_rows:
+                if row["job_source"] in ("apify_extension", "apify_primary") and not row["attempts"]:
+                    if not available:
+                        continue
+                    available -= 1
+                eligible.append(row)
+            extension_rows = eligible
             remaining = capacity - len(extension_rows)
             backfill_capacity = min(
                 remaining,

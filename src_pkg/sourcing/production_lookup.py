@@ -6,7 +6,7 @@ import os
 import time
 
 from . import apify_lookup as apify, config, healthboard_auth, quick_sourcer_client as hub
-from . import resume_identity, store
+from . import experimental_fallback, store
 
 JOB = "apify_primary"
 HUB = "experimental_hub"
@@ -14,7 +14,8 @@ HUB = "experimental_hub"
 
 def enabled():
     # A pilot token alone must never route regular extension traffic to Apify.
-    return (healthboard_auth.enabled() and apify.configured()
+    return (not experimental_fallback.medhunt2() and not experimental_fallback.enabled()
+            and healthboard_auth.enabled() and apify.configured()
             and os.getenv("MEDHUNT_APIFY_PRIMARY", "0").strip().lower() in ("1", "true", "yes", "on"))
 
 
@@ -22,19 +23,11 @@ def fallback_ready():
     return bool(config.QUICK_SOURCER_JOBS_API_KEY and config.QUICK_SOURCER_JOBS_BASE_URL)
 
 
-def _usable(record, name):
+def _usable(record):
     if record.get("status") != "found":
-        return False
-    if not resume_identity.names_match(name, record.get("name")):
         return False
     public = hub.public_lookup_result(record)
     return bool(public["phones"] or public["emails"])
-
-
-def _reason(record):
-    if record.get("error") == "Apify returned a different name. No contacts saved.":
-        return "different_name"
-    return "no_usable_contact"
 
 
 def _failed(message, meta):
@@ -47,7 +40,7 @@ def _hub_record(payload, name, meta):
     result = hub.normalize(payload)
     if result["status"] not in ("found", "not_found"):
         return _failed("Experimental Hub did not complete the lookup.", meta)
-    if not _usable(result, name):
+    if not _usable(result):
         return {**hub._empty("not_found"), **meta}
     return {**result, **meta}
 
@@ -63,7 +56,7 @@ def _write(candidate, result):
     if result["status"] != "found":
         return {**hub.public_lookup_result(result), **metadata}
     current = store.get_candidate(cid)
-    if not current or not resume_identity.names_match(current.get("name"), result["name"]):
+    if not apify.same_candidate(current, candidate):
         return {**hub.public_lookup_result(hub._empty("error", "Candidate changed during lookup.")), **metadata}
     provider = apify.SOURCE if source == apify.SOURCE else hub.CONTACT_SOURCE
     saved = hub.apply_to_candidate(cid, result, provider=provider)
@@ -79,9 +72,9 @@ def find(name, location, *, budget=155):
     except apify.LookupFailure:
         meta["fallback_reason"] = "apify_unavailable"
     else:
-        if _usable(primary, name):
+        if _usable(primary):
             return {**primary, "lookup_provider": apify.SOURCE}
-        meta.update(apify_run_id=primary.get("apify_run_id"), fallback_reason=_reason(primary))
+        meta.update(apify_run_id=primary.get("apify_run_id"), fallback_reason="no_usable_contact")
     remaining = until - time.monotonic()
     if not fallback_ready() or remaining < 1:
         return _failed("Experimental Hub unavailable or time budget exhausted.", meta)
@@ -168,8 +161,8 @@ def advance(job, candidate):
         else:
             if record is None:
                 return _defer(job, state, 2)
-            if _usable(record, candidate["name"]):
+            if _usable(record):
                 return _write(candidate, {**record, **state})
-            reason = _reason(record)
+            reason = "no_usable_contact"
     state["fallback_reason"] = reason
     return _advance_hub(job, candidate, state)

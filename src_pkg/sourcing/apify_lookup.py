@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import re
 import time
+import uuid
 import httpx
 
-from . import person_name, quick_sourcer_client as records, resume_identity, store
+from . import person_name, quick_sourcer_client as records, store
 from .outbound_tls import verified_context
 
 ACTOR = "VmfhYQ9tW4ijMWpuN"
@@ -27,6 +29,25 @@ ROOT = "https://api.apify.com/v2/"
 
 class LookupFailure(Exception):
     """Only constant, user-safe messages may cross the extension boundary."""
+
+
+class CapacityBusy(LookupFailure):
+    """No submission was made, or the provider explicitly rejected it."""
+
+
+class ConcurrencyLimit(CapacityBusy):
+    """Apify refused this start because the account has too many active runs."""
+
+
+class StartRejected(LookupFailure):
+    """A definitive client error. Free the reservation but do not retry."""
+
+
+MAX_CONCURRENCY_RETRIES = 5
+
+
+def _retry_delay(rejections):
+    return min(30, 2 ** rejections) + random.uniform(0, 0.75)
 
 
 def configured():
@@ -50,6 +71,16 @@ def _request(path, body=None):
             timeout=15, verify=verified_context(), follow_redirects=False,
         )
         if not response.is_success:
+            if body is not None and 400 <= response.status_code < 500 and response.status_code != 408:
+                try:
+                    payload = response.json()
+                except ValueError:
+                    payload = None
+                error = payload.get("error") if isinstance(payload, dict) else None
+                if (response.status_code in (402, 429) and isinstance(error, dict)
+                        and error.get("type") == "concurrent-runs-limit-exceeded"):
+                    raise ConcurrencyLimit("Apify concurrent run limit reached.")
+                raise StartRejected(f"Apify request failed (HTTP {response.status_code}).")
             raise LookupFailure(f"Apify request failed (HTTP {response.status_code}).")
         return response.json()
     except (httpx.HTTPError, ValueError, OSError):
@@ -71,11 +102,24 @@ def start(name, location):
     query = ", ".join(filter(None, [name, str(location or "").strip()]))
     if not name or len(query) > 500 or any(x in query for x in "\n\r"):
         raise LookupFailure("Review the candidate name and location.")
-    return _run(_request(f"actors/{ACTOR}/runs?maxTotalChargeUsd=0.05&timeout=120&memory=128", {
-        "names": [query], "maxItems": 1, "maxItemsPerSearch": 1, "maxConcurrency": 1,
-        "demoMode": False, "includeEmails": True, "fillMissingContacts": False,
-        "compact": False, "flattenedOutput": False,
-    }))["id"]
+    if not configured():
+        raise LookupFailure("Apify test is disabled.")
+    owner = uuid.uuid4().hex
+    if not store.reserve_apify_run(owner):
+        raise CapacityBusy("Waiting for an Apify slot.")
+    try:
+        rid = _run(_request(f"actors/{ACTOR}/runs?maxTotalChargeUsd=0.05&timeout=120&memory=128", {
+            "names": [query], "maxItems": 1, "maxItemsPerSearch": 1, "maxConcurrency": 1,
+            "demoMode": False, "includeEmails": True, "fillMissingContacts": False,
+            "compact": False, "flattenedOutput": False,
+        }))["id"]
+    except (StartRejected, ConcurrencyLimit):
+        store.cancel_apify_reservation(owner)
+        raise
+    # A timeout or malformed response may hide a paid run. Keep that lease
+    # until expiry and never POST again on an ambiguous outcome.
+    store.bind_apify_run(owner, rid)
+    return rid
 
 
 def _text(x):
@@ -103,8 +147,8 @@ def _phones(row):
     return [p for n, p in phones.items() if n not in inactive]
 
 
-def display_record(row):
-    """Keep the actor's requested fields intact, including nonstandard and inactive contacts."""
+def redact_contacts(row):
+    """Apply current contact suppression when reading historical data, too."""
     blocked = store.dnc_contact_keys()
 
     def redact(value):
@@ -116,7 +160,11 @@ def display_record(row):
             return "[Do not contact]"
         return value
 
-    return {key: redact(row[key]) for key in FIELDS.split(",") if key in row}
+    return redact(row)
+
+
+def display_record(row):
+    return redact_contacts({key: row[key] for key in FIELDS.split(",") if key in row})
 
 
 def parse(rows, name, *, display=True):
@@ -140,9 +188,7 @@ def parse(rows, name, *, display=True):
     if any(row.get(k) is not None and not isinstance(row[k], list) for k in ("phones", "phoneDetails", "emails")):
         result["error"] = "Unrecognized contact format. Review the original fields."
         return result
-    if not resume_identity.names_match(name, reported):
-        result["error"] = "Apify returned a different name. No contacts saved."
-        return result
+    # Provider name is provenance, not the selected profile's identity.
     emails = list(dict.fromkeys(_text(x).lower() for x in row.get("emails") or []
                                 if re.fullmatch(r"[^\s@*]+@[^\s@*]+\.[^\s@*]+", _text(x))))
     phones = _phones(row)
@@ -161,7 +207,10 @@ def parse(rows, name, *, display=True):
 def poll(rid, name, *, display=True):
     run = _run(_request("actor-runs/" + _id(rid)), rid)
     if run.get("status") in {"READY", "RUNNING", "TIMING-OUT", "ABORTING"}:
+        store.update_apify_run(rid, terminal=False)
         return None
+    if run.get("status") in {"SUCCEEDED", "FAILED", "TIMED-OUT", "ABORTED"}:
+        store.update_apify_run(rid, terminal=True)
     if run.get("status") != "SUCCEEDED":
         raise LookupFailure("Apify did not finish successfully.")
     dataset = _id(run.get("defaultDatasetId"))
@@ -173,7 +222,18 @@ def poll(rid, name, *, display=True):
 
 def find(name, location, *, wait_seconds=145, display=True):
     deadline = time.monotonic() + wait_seconds
-    rid = start(name, location)
+    rejections = 0
+    while True:
+        try:
+            rid = start(name, location)
+            break
+        except CapacityBusy as exc:
+            if isinstance(exc, ConcurrencyLimit):
+                rejections += 1
+            delay = _retry_delay(rejections)
+            if rejections > MAX_CONCURRENCY_RETRIES or time.monotonic() + delay >= deadline:
+                raise
+            time.sleep(delay)
     while time.monotonic() < deadline:
         result = poll(rid, name, display=display)
         if result is not None:
@@ -182,31 +242,59 @@ def find(name, location, *, wait_seconds=145, display=True):
     raise LookupFailure("Apify timed out. Check the existing run before retrying.")
 
 
+def same_candidate(current, selected):
+    return bool(current) and all(current.get(k) == selected.get(k) for k in
+                                 ("id", "source", "source_id", "name", "location"))
+
+
 def apply(candidate, result):
     # Never clear a production record because a pilot search missed or failed.
     display = {"source": SOURCE, "apify_run_id": result.get("apify_run_id")}
     if "apify_display" in result:
         display["apify_display"] = result["apify_display"]
-    if result["status"] != "found":
-        return {**records.public_lookup_result(result), **display}
+    public = records.public_lookup_result(result)
+    if public["status"] != "found" or not (public["phones"] or public["emails"]):
+        if public["status"] == "found":
+            public["status"] = "not_found"
+        return {**public, **display}
     cid = int(candidate["id"])
     current = store.get_candidate(cid)
-    if not current or not resume_identity.names_match(current.get("name"), result["name"]):
+    if not same_candidate(current, candidate):
         raise LookupFailure("The candidate changed during lookup. No contacts saved.")
     public = records.apply_to_candidate(cid, result, provider=SOURCE)
     return {**public, **display}
 
 
+def queue_start(job, candidate, state):
+    """Only undo the claim when a paid run is known not to have started."""
+    if int(job["attempts"]) != 1:
+        raise LookupFailure("Submission interrupted. Check Apify runs before retrying.")
+    try:
+        return start(candidate["name"], candidate.get("location") or "")
+    except CapacityBusy as exc:
+        provider_busy = isinstance(exc, ConcurrencyLimit)
+        retries = state.get("concurrency_retries", 0) + int(provider_busy)
+        if retries > MAX_CONCURRENCY_RETRIES:
+            raise
+        state["concurrency_retries"] = retries
+        store.defer_contact_lookup_job(
+            int(job["id"]), "apify_concurrency_limit" if provider_busy else "apify_waiting_for_slot",
+            state=state,
+            retry_at=time.time() + _retry_delay(retries if provider_busy else 0),
+        )
+        return None
+
+
 def advance(job, candidate):
-    """Persist paid run ID before polling. Never automatically repeat the POST."""
+    """Persist a paid run ID before polling. Never repeat an accepted POST."""
     state = job.get("result") or {}
     if isinstance(state, str):
         state = json.loads(state)
     rid = state.get("apify_run_id")
     if not rid:
-        if int(job["attempts"]) != 1:
-            raise LookupFailure("Submission interrupted. Check Apify runs before retrying.")
-        rid = start(candidate["name"], candidate.get("location"))
+        rid = queue_start(job, candidate, state)
+        if rid is None:
+            return None
         state = {"apify_run_id": rid, "submitted_at": time.time()}
     else:
         if time.time() - float(state["submitted_at"]) > 180:

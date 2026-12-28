@@ -80,7 +80,7 @@ def service(monkeypatch):
     def tick(seconds=6):
         clock[0] += seconds
         job = store.claim_contact_lookup_job()
-        assert job and job["job_source"] == prod.JOB
+        assert job and job["job_source"] == getattr(s, "expected_source", prod.JOB)
         return queue._process_job(job)["status"]
     s.tick = tick
     s.read = lambda: api.contact_lookup_queue_status(s.batch, s.request)["items"][0]["result"]
@@ -155,7 +155,12 @@ def test_hub_fallback_once(service, scenario):
     api.enqueue_experimental_contact_lookups(s.batch, s.request)
     assert s.tick() == "pending"
     if "hub" not in s.hits:
-        assert s.tick(130 if scenario == "timeout" else 6) == "pending"
+        assert s.tick(130 if scenario == "timeout" else 6) == ("succeeded" if scenario == "different_name" else "pending")
+    if scenario == "different_name":
+        assert s.hits == ["apify","poll","items"]
+        assert s.read()["phones"] == ["2025550111"]
+        assert store.get_candidate(s.cid)["name"] == "Alex Example"
+        return
     assert s.hits[-1] == "hub" and not s.deliveries
     s.hub_status = "running"
     assert s.tick() == "pending"
@@ -193,7 +198,11 @@ def test_failed_pair_preserves_existing_candidate(service, monkeypatch, mode):
     terminal = s.tick()
     if terminal == "pending":
         terminal = s.tick(305 if mode == "deadline" else 6)
-    assert terminal == ("not_found" if mode in ("empty", "different_name") else "failed")
+    if mode == "different_name":
+        assert terminal == "succeeded" and s.read()["phones"] == ["2025550122"]
+        assert s.read()["lookup_provider"] == prod.HUB
+        return
+    assert terminal == ("not_found" if mode == "empty" else "failed")
     assert s.hits.count("hub") <= 1 and not s.deliveries
     assert store.get_candidate(s.cid)["phones"] == ["2025550199"]
     assert not store.claim_contact_lookup_job()
@@ -241,3 +250,84 @@ def test_ceipal_preserved_with_phone_only(service):
     assert s.read()["ats_destination"] == "ceipal" and s.read()["resume_required"]
     assert contact_access.project_candidate(store.get_candidate(s.cid))["contacts_trusted"]
     assert not s.deliveries and "hub" not in s.hits
+
+@pytest.mark.parametrize("case,outcome", [
+    ("hub", "found"), ("empty_record", "found"), ("miss", "not_found"),
+    ("failure", "failed"), ("mismatch", "found"), ("both_failed", "failed"),
+    ("apify_failed", "failed"), ("hub_failed", "found"), ("submit_failed", "found"),
+    ("suppression", "not_found"), ("busy", "found"), ("changed", "failed"),
+])
+def test_experimental_first(service, monkeypatch, case, outcome):
+    s = service
+    s.expected_source = "experimental_extension"
+    monkeypatch.delenv("MEDHUNT_APIFY_PRIMARY")
+    monkeypatch.setenv("MEDHUNT_APIFY_FALLBACK","1")
+    events=[]
+    monkeypatch.setattr(healthboard_auth,"report_enrichment_service",lambda **kw:events.append(kw))
+    if case not in ("hub","suppression"):
+        s.fallback = ({"found":True,"name":"Alex Example"} if case=="empty_record" else {"found":False})
+    if case=="suppression":
+        store.add_dnc("2025550122")
+    if case in ("failure","both_failed","hub_failed"):
+        s.hub_status="failed"
+    if case=="submit_failed":
+        s.hub_code=503
+    if case in ("failure","miss"):
+        s.primary=[]
+    if case in ("both_failed","apify_failed"):
+        s.apify_status="FAILED"
+    if case=="mismatch":
+        s.primary[0]["fullName"]="Someone Else"
+    if case=="busy":
+        real=apify_lookup.start
+        first=[True]
+        def once(*a):
+            if first and first.pop():
+                raise apify_lookup.ConcurrencyLimit()
+            return real(*a)
+        monkeypatch.setattr(apify_lookup,"start",once)
+    api.enqueue_experimental_contact_lookups(s.batch,s.request)
+    for i in range(8):
+        status=s.tick(12)
+        if case=="changed" and i==1:
+            monkeypatch.setattr(queue.fallback,"fingerprint",lambda c:"changed")
+        if status!="pending":
+            break
+    assert s.hits[0]=="hub"
+    assert s.hits.count("apify")==int(case not in ("hub","suppression","changed"))
+    assert len(events)==1 and events[0]["status"]==outcome
+    assert events[0]["provider"]==("experimental_hub" if case in ("hub","suppression") else "apify_fallback")
+    assert bool(s.deliveries)==(outcome=="found")
+    body=api.HaloLookupResponseIn(user_id="user",run_id=s.batch.run_id,candidate_id=s.cid)
+    response=api.halo_lookup_response(body)
+    assert response["lookup_status"]==outcome
+    if case=="mismatch":
+        assert response["apify"]["record"]["fullName"]=="Someone Else"
+        assert response["apify"]["status"] == "found"
+        assert s.read()["phones"] == ["2025550111"] and "apify_display" not in s.read()
+        assert store.get_candidate(s.cid)["phones"] == ["2025550111"]
+        assert store.get_candidate(s.cid)["name"] == "Alex Example"
+        store.add_dnc("2025550111")
+        assert "2025550111" not in str(api.halo_lookup_response(body))
+    if case=="empty_record":
+        assert response["experimental"]["status"]=="not_found"
+        assert response["apify"]["status"]=="found"
+    with pytest.raises(api.HTTPException) as err:
+        api.halo_lookup_response(api.HaloLookupResponseIn(user_id="other",run_id=s.batch.run_id,candidate_id=s.cid))
+    assert err.value.status_code==404
+
+
+def test_medhunt2_defaults_and_kill_switch(service, monkeypatch):
+    monkeypatch.delenv("MEDHUNT_APIFY_FALLBACK", raising=False)
+    monkeypatch.setenv("RENDER_EXTERNAL_HOSTNAME", "medhunt2.onrender.com")
+    health = api.health()
+    assert health["experimental_primary"] and health["apify_fallback_active"]
+    assert not health["primary_active"] and health["apify_max_concurrent"] == 25
+    monkeypatch.setenv("MEDHUNT_APIFY_FALLBACK", "0")
+    assert api.health()["experimental_primary"] and not api.health()["apify_fallback_active"]
+    monkeypatch.delenv("MEDHUNT_APIFY_FALLBACK")
+    monkeypatch.delenv("APIFY_TEST_TOKEN")
+    assert api.health()["experimental_primary"] and not api.health()["apify_fallback_active"]
+    monkeypatch.setenv("APIFY_TEST_TOKEN", "fake")
+    monkeypatch.setenv("RENDER_EXTERNAL_HOSTNAME", "medhunt1.onrender.com")
+    assert not api.health()["apify_fallback_active"]

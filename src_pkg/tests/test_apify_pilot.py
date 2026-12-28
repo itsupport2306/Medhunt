@@ -137,7 +137,7 @@ def test_no_match_does_not_erase_existing(pilot):
     cid, req, calls, _ = pilot
     api.pilot_candidate(cid, req)
     before = store.get_candidate(cid)["phones"]
-    for rows in [[], [dict(ROW, fullName="Other Example")]]:
+    for rows in [[], [dict(ROW, fullName="Other Example", phones=[], primaryPhone=None, phoneDetails=[], emails=[])]]:
         out = adapter.apply(store.get_candidate(cid), adapter.parse(rows, "Alice Example"))
         assert out["status"] == "not_found"
         assert store.get_candidate(cid)["phones"] == before
@@ -151,7 +151,7 @@ def test_wrong_actor_or_dataset(pilot):
 
 
 @pytest.mark.parametrize("change", [
-    {"freePlanNote": "free"}, {"phones": "nonstandard"}, {"fullName": "Alice Different"},
+    {"freePlanNote": "free"}, {"phones": "nonstandard"},
     {"phones": ["short"], "phoneDetails": [], "primaryPhone": None, "emails": ["masked***@example.test"]},
 ])
 def test_display_is_independent_of_contact_storage(pilot, change):
@@ -189,7 +189,10 @@ def test_mismatched_batch_visible_only_to_requesting_user(pilot, monkeypatch):
     queue._process_job(store.claim_contact_lookup_job())
     outcome = api.contact_lookup_queue_status(batch, req)["items"][0]["result"]
     assert outcome["apify_display"] == ROW and outcome["apify_run_id"] == "run987654321"
-    assert not outcome["resume_required"] and not deliveries
+    assert outcome["status"] == "found" and outcome["resume_required"]
+    assert outcome["phones"] and outcome["emails"] and deliveries
+    assert store.get_candidate(cid)["name"] == "Alice Example"
+    assert resume_identity.api_name(store.get_candidate(cid)) == "Alice Different"
     req.state.user["sub"] = "another-user"
     assert not api.contact_lookup_queue_status(batch, req)["items"]
 

@@ -528,22 +528,24 @@ def get_lookup_job(job_id: str) -> dict:
     return _call("GET", f"/jobs/{job_id}", jobs=True)
 
 
-def complete_lookup_job(candidate_id: int, candidate: dict, payload: dict) -> dict:
+def complete_lookup_job(candidate_id: int, candidate: dict, payload: dict, *, project=None) -> dict:
     """Apply a completed Hub job using the same normalization as /find."""
     result = normalize(payload)
     result["api_response"] = {"http_status": 200, "body": payload}
     if result.get("status") in {"found", "not_found"}:
         name = person_name.normalize_person_name(candidate.get("name") or "") or str(candidate.get("name") or "")
         _remember(_experimental_key(name, str(candidate.get("location") or "")), candidate_id, result)
-    return apply_to_candidate(candidate_id, result)
+    return project(candidate, result) if project else apply_to_candidate(candidate_id, result)
 
 
-def cached_candidate_lookup(candidate_id: int, candidate: dict, *, experimental_only: bool = False) -> dict | None:
+def cached_candidate_lookup(candidate_id: int, candidate: dict, *, experimental_only: bool = False, project=None) -> dict | None:
     """Use fresh trusted contacts or a Quick Sourcer cache entry."""
     name = person_name.normalize_person_name(candidate.get("name") or "") or str(candidate.get("name") or "")
     location = str(candidate.get("location") or "")
     if experimental_only:
         cached = _cached(_experimental_key(name, location))
+        if cached and project:
+            return project(candidate, cached)
         return apply_to_candidate(candidate_id, cached) if cached else None
     verification = candidate.get("verification") or {}
     if verification.get("source") not in (CONTACT_SOURCE, "apify_truepeoplesearch"):

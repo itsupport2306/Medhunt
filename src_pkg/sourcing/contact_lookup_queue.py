@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import httpx
 import hashlib
 import json
 import logging
@@ -8,7 +9,7 @@ import threading
 import time
 
 from . import (
-    apify_lookup, ats_routing, ceipal_delivery, config, healthboard_auth, nexus_delivery,
+    experimental_fallback as fallback, apify_lookup, ats_routing, ceipal_delivery, config, healthboard_auth, nexus_delivery,
     production_lookup, quick_sourcer_client, store,
 )
 
@@ -47,7 +48,7 @@ def _use_experimental_jobs(job: dict) -> bool:
     )
 
 
-def _experimental_job(job: dict, candidate: dict) -> dict | None:
+def _experimental_job(job: dict, candidate: dict, *, with_fallback=False) -> dict | None:
     """Advance a Hub job one step without occupying a worker while it runs."""
     saved = job.get("result") or {}
     if isinstance(saved, str):
@@ -57,11 +58,14 @@ def _experimental_job(job: dict, candidate: dict) -> dict | None:
             saved = {}
     upstream_id = str(saved.get("upstream_job_id") or "") if isinstance(saved, dict) else ""
     submitted_at = saved.get("hub_submitted_at") if isinstance(saved, dict) else None
+    options = {"project": fallback.hub_result} if with_fallback else {}
+    if with_fallback and submitted_at and time.time() - submitted_at > 300:
+        return {"status": "failed", "upstream_job_id": upstream_id, "upstream_status": "timeout"}
     had_upstream_id = bool(upstream_id)
     if not upstream_id:
         cached = quick_sourcer_client.cached_candidate_lookup(
             int(job["candidate_id"]), candidate,
-            experimental_only=str(job.get("job_source") or "") == "experimental_extension",
+            experimental_only=str(job.get("job_source") or "") == "experimental_extension", **options,
         )
         if cached:
             return cached
@@ -89,7 +93,7 @@ def _experimental_job(job: dict, candidate: dict) -> dict | None:
                 return {"status": "failed", "error": "Hub completed without a result.",
                         "upstream_job_id": upstream_id, "upstream_status": state,
                         "hub_attempts": upstream.get("attempts")}
-            result = quick_sourcer_client.complete_lookup_job(int(job["candidate_id"]), candidate, payload)
+            result = quick_sourcer_client.complete_lookup_job(int(job["candidate_id"]), candidate, payload, **options)
             result["upstream_job_id"] = upstream_id
             result["upstream_status"] = state
             result["hub_attempts"] = upstream.get("attempts")
@@ -134,6 +138,10 @@ def _terminal(job: dict, status: str, result: dict) -> dict:
     provider = apify_lookup.SOURCE if job.get("job_source") == apify_lookup.JOB else "quick_sourcer"
     if job.get("job_source") == production_lookup.JOB:
         provider = result.get("lookup_provider") or production_lookup.JOB
+    if job.get("job_source") == "experimental_extension" and result.get("lookup_provider") in (fallback.PROVIDER, fallback.HUB):
+        provider = result["lookup_provider"]
+    if public_status == "found" and not (result.get("phones") or result.get("emails")):
+        public_status = "not_found"
     store.record_enrichment_event(
         user_id or "local", candidate_id, public_status,
         provider=provider, run_id=run_id,
@@ -209,11 +217,15 @@ def _process_job(job: dict) -> dict:
         return {"status": "paused", "job_id": int(job["id"])}
     pilot = job.get("job_source") == apify_lookup.JOB
     production = job.get("job_source") == production_lookup.JOB
+    state = job.get("result") or {}
+    if isinstance(state, str):
+        state = json.loads(state)
+    paid_stage = job.get("job_source") == "experimental_extension" and state.get("fallback_stage") == "apify"
     if pilot:
         if not apify_lookup.configured():
             return _retry(job, "Apify test is disabled.")
     elif str(job.get("job_source") or "") == "experimental_extension":
-        if not (config.QUICK_SOURCER_JOBS_BASE_URL and config.QUICK_SOURCER_JOBS_API_KEY):
+        if not paid_stage and not (config.QUICK_SOURCER_JOBS_BASE_URL and config.QUICK_SOURCER_JOBS_API_KEY):
             return _retry(job, "experimental_hub_unconfigured")
     elif not production and not quick_sourcer_client.configured():
         return _retry(job, "lookup_provider_unavailable")
@@ -243,6 +255,20 @@ def _process_job(job: dict) -> dict:
                 result = apify_lookup.advance(job, candidate)
             except apify_lookup.LookupFailure as exc:
                 return _retry(job, str(exc))
+            if result is None:
+                return {"status": "pending", "job_id": int(job["id"])}
+        elif paid_stage:
+            result = fallback.advance(job, candidate, state)
+            if result is None:
+                return {"status": "pending", "job_id": int(job["id"])}
+            if result["status"] == "failed":
+                return _terminal(job, "failed", result)
+        elif job.get("job_source") == "experimental_extension" and fallback.enabled():
+            try:
+                primary = _experimental_job(job, candidate, with_fallback=True)
+            except (httpx.HTTPError, ValueError, OSError):
+                primary = {"status": "failed"}
+            result = fallback.schedule(job, candidate, primary) if primary is not None else None
             if result is None:
                 return {"status": "pending", "job_id": int(job["id"])}
         elif _use_experimental_jobs(job):

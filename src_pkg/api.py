@@ -32,7 +32,7 @@ from pydantic import BaseModel, Field
 from sourcing import (
     store, intake, ranking, outreach, config, storage,
     resume_enrichment, resume_identity, contact_access,
-    person_name, phone_policy, quick_sourcer_client, apify_lookup, production_lookup,
+    person_name, phone_policy, quick_sourcer_client, apify_lookup, production_lookup, experimental_fallback,
     nexus_delivery, resume_extraction, watcher_notifications, healthboard_auth,
     profile_resume, zoom_sms,
     contact_lookup_queue, ats_routing, ceipal_delivery, nexus_taxonomy, nexus_sync, memory_monitor,
@@ -65,7 +65,7 @@ async def lifespan(_app: FastAPI):
         nexus_delivery.stop()
 
 
-APP_VERSION = "3.37.26"
+APP_VERSION = "3.37.27"
 
 app = FastAPI(
     title="Medhunt Sourcing Assistant",
@@ -860,6 +860,9 @@ def health():
         "version": APP_VERSION,
         "pilot_ready": bool(healthboard_auth.enabled() and apify_lookup.configured()),
         "primary_active": production_lookup.enabled(),
+        "experimental_primary": production_lookup.fallback_ready() and not production_lookup.enabled(),
+        "apify_fallback_active": production_lookup.fallback_ready() and experimental_fallback.enabled(),
+        "apify_max_concurrent": store.APIFY_MAX_RUNS,
         "fallback_configured": production_lookup.fallback_ready(),
         # Browser-facing capability flags remain vendor-neutral. Endpoints,
         # credentials, and orchestration names stay inside the backend.
@@ -1106,7 +1109,8 @@ def enqueue_experimental_contact_lookups(body: ContactLookupBatchIn, request: Re
 
 def _enqueue_contact_lookups(body: ContactLookupBatchIn, request: Request, *, job_source: str):
     actor = _request_user(request)
-    if job_source in {"extension", "experimental_extension"} and production_lookup.enabled():
+    if (job_source in {"extension", "experimental_extension"} and production_lookup.enabled()
+            and not (job_source == "experimental_extension" and experimental_fallback.enabled())):
         job_source = production_lookup.JOB
     if job_source == "experimental_extension" and not (
         config.QUICK_SOURCER_JOBS_BASE_URL and config.QUICK_SOURCER_JOBS_API_KEY
@@ -1218,16 +1222,40 @@ def contact_lookup_api_response(candidate_id: int, run_id: str, request: Request
     }
 
 
+class HaloLookupResponseIn(BaseModel):
+    user_id: str = Field(min_length=1, max_length=80)
+    run_id: str = Field(min_length=1, max_length=120)
+    candidate_id: int = Field(gt=0)
+
+
+@app.post("/internal/halo/lookup-response")
+def halo_lookup_response(body: HaloLookupResponseIn):
+    owner = body.user_id.strip()
+    if not owner or not body.run_id.strip():
+        raise HTTPException(422, "Missing lookup identifiers.")
+    data = store.list_contact_lookup_jobs(body.run_id, [body.candidate_id], requested_by=owner)
+    if len(data["items"]) != 1:
+        raise HTTPException(404, "Lookup unavailable.")
+    job = data["items"][0]
+    if job["status"] not in {"succeeded", "not_found", "blocked", "failed"}:
+        raise HTTPException(409, "Lookup is still in progress.")
+    return experimental_fallback.response_for(job)
+
+
 def _public_contact_lookup_job(item: dict) -> dict:
     request_id = "LQ-" + hashlib.sha256(
         str(item.get("job_key") or item.get("id") or "").encode()
     ).hexdigest()[:12].upper()
     result = dict(item.get("result") or {})
     result.pop("api_response", None)
+    if item.get("job_source") == "experimental_extension":
+        for private in ("candidate_key", "expected_attempt", "apify_display", "waiting_since", "fallback_stage"):
+            result.pop(private, None)
     if item.get("job_source") in ("experimental_extension", production_lookup.JOB):
         result["debug"] = {
             "route": (result.get("lookup_provider") or apify_lookup.SOURCE
-                      if item.get("job_source") == production_lookup.JOB else "experimental_hub"),
+                      if item.get("job_source") == production_lookup.JOB else
+                      result.get("lookup_provider") or ("apify_fallback" if result.get("hub_outcome") else "experimental_hub")),
             "run_id": str(item.get("run_id") or "")[:64],
             "medhunt_created_at": item.get("created"),
             "medhunt_updated_at": item.get("updated"),
