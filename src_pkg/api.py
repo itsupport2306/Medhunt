@@ -65,7 +65,7 @@ async def lifespan(_app: FastAPI):
         nexus_delivery.stop()
 
 
-APP_VERSION = "3.37.30"
+APP_VERSION = "3.37.31"
 
 app = FastAPI(
     title="Medhunt Sourcing Assistant",
@@ -886,7 +886,7 @@ def halo_api_monitor():
         if queue.get("processing_job_key") else ""
     )
     return {
-        "service": "medhunt1",
+        "service": "medhunt2" if experimental_fallback.medhunt2() else "medhunt1",
         "lookup_provider": {
             "enabled": bool(status.get("enabled")),
             "configured": bool(status.get("configured")),
@@ -1110,6 +1110,8 @@ def enqueue_experimental_contact_lookups(body: ContactLookupBatchIn, request: Re
 
 def _enqueue_contact_lookups(body: ContactLookupBatchIn, request: Request, *, job_source: str):
     actor = _request_user(request)
+    if job_source == "extension" and experimental_fallback.routes_experimental():
+        job_source = "experimental_extension"
     if (job_source in {"extension", "experimental_extension"} and production_lookup.enabled()
             and not (job_source == "experimental_extension" and experimental_fallback.enabled())):
         job_source = production_lookup.JOB
@@ -1249,7 +1251,7 @@ def _public_contact_lookup_job(item: dict) -> dict:
     ).hexdigest()[:12].upper()
     result = dict(item.get("result") or {})
     result.pop("api_response", None)
-    if item.get("job_source") == "experimental_extension":
+    if item.get("job_source") in ("experimental_extension", "extension", "halo_backfill"):
         for private in ("candidate_key", "expected_attempt", "apify_display", "waiting_since", "fallback_stage"):
             result.pop(private, None)
     if item.get("job_source") in ("experimental_extension", production_lookup.JOB):
@@ -2315,6 +2317,7 @@ def _record_enrichment(request: Request | None, candidate_id: int, status: str,
             status=normalized_status,
             source=source,
             run_id=run_id,
+            **({"provider": provider} if provider != "quick_sourcer" else {}),
         )
     except Exception as exc:
         # The paid/contact result is already complete. Analytics delivery must
@@ -2339,10 +2342,11 @@ def enrich_one(cid: int, request: Request = None):
     _record_enrichment(
         request, cid,
         result.get("status") or result.get("enrich_status") or "unknown",
-        provider=result.get("lookup_provider") or "quick_sourcer",
+        provider=result.get("lookup_provider") or (experimental_fallback.HUB if experimental_fallback.routes_experimental() else "quick_sourcer"),
     )
     if (
-        (result.get("status") == "found" if primary else result.get("status") != "blocked")
+        (result.get("status") == "found" if primary or experimental_fallback.routes_experimental()
+         else result.get("status") != "blocked")
         and result.get("ats_destination", "nexus") == "nexus"
     ):
         nexus_delivery.queue_latest_resume_if_ready(cid, str(actor.get("sub") or "local"))
@@ -2610,7 +2614,7 @@ def contact_lookup_batch(body: ContactLookupBatchIn, request: Request = None):
     for candidate_id, item in (result.get("results") or {}).items():
         _record_enrichment(
             request, int(candidate_id), item.get("status") or "unknown",
-            provider=item.get("lookup_provider") or "quick_sourcer", run_id=body.run_id,
+            provider=item.get("lookup_provider") or (experimental_fallback.HUB if experimental_fallback.routes_experimental() else "quick_sourcer"), run_id=body.run_id,
         )
     return result
 
@@ -3108,6 +3112,22 @@ def build_professional_profile_resume(cid: int, body: ProfessionalProfileResumeI
         "document_type": "public_professional_profile",
         "resume": _public_resume(resume),
     }
+
+
+@app.post("/internal/halo/experimental-record")
+def halo_experimental_record(body: QuickSourcerFindIn):
+    """Service-authenticated directory search, without extension or ATS side effects."""
+    if not experimental_fallback.routes_experimental():
+        raise HTTPException(503, "Experimental routing unavailable.")
+    record = experimental_fallback.direct(body.name, body.location, budget=125)
+    if record["status"] not in {"found", "not_found"}:
+        raise HTTPException(502, "Contact search did not complete.")
+    addresses = [a for a in record.get("addresses") or [] if isinstance(a, str)]
+    return {"found": record["status"] == "found", "name": record.get("name"),
+            "source": record.get("lookup_provider"), "summary": {
+                "phones": [p["value"] for p in record.get("phones") or []],
+                "emails": record.get("emails") or [], "addresses": addresses,
+                "names": record.get("also_known_as") or []}}
 
 
 @app.post("/records/find")

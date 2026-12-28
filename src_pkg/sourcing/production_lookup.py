@@ -58,7 +58,7 @@ def _write(candidate, result):
     current = store.get_candidate(cid)
     if not apify.same_candidate(current, candidate):
         return {**hub.public_lookup_result(hub._empty("error", "Candidate changed during lookup.")), **metadata}
-    provider = apify.SOURCE if source == apify.SOURCE else hub.CONTACT_SOURCE
+    provider = apify.SOURCE if source in {apify.SOURCE, experimental_fallback.PROVIDER} else hub.CONTACT_SOURCE
     saved = hub.apply_to_candidate(cid, result, provider=provider)
     return {**saved, "source": result.get("source") or source, **metadata}
 

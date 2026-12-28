@@ -24,8 +24,15 @@ _HALO_BACKFILL_MAX_ATTEMPTS = 3
 _UPSTREAM_POLL_SECONDS = 5.0
 
 
+def _routed_job(job):
+    source = job.get("job_source")
+    return source == "experimental_extension" or (
+        source in {"extension", "halo_backfill"} and fallback.routes_experimental()
+    )
+
+
 def _use_experimental_jobs(job: dict) -> bool:
-    if str(job.get("job_source") or "") == "experimental_extension":
+    if _routed_job(job):
         return True
     saved = job.get("result") or {}
     if isinstance(saved, str):
@@ -65,7 +72,7 @@ def _experimental_job(job: dict, candidate: dict, *, with_fallback=False) -> dic
     if not upstream_id:
         cached = quick_sourcer_client.cached_candidate_lookup(
             int(job["candidate_id"]), candidate,
-            experimental_only=str(job.get("job_source") or "") == "experimental_extension", **options,
+            experimental_only=_routed_job(job), **options,
         )
         if cached:
             return cached
@@ -138,8 +145,8 @@ def _terminal(job: dict, status: str, result: dict) -> dict:
     provider = apify_lookup.SOURCE if job.get("job_source") == apify_lookup.JOB else "quick_sourcer"
     if job.get("job_source") == production_lookup.JOB:
         provider = result.get("lookup_provider") or production_lookup.JOB
-    if job.get("job_source") == "experimental_extension" and result.get("lookup_provider") in (fallback.PROVIDER, fallback.HUB):
-        provider = result["lookup_provider"]
+    if _routed_job(job):
+        provider = fallback.PROVIDER if result.get("lookup_provider") == fallback.PROVIDER else fallback.HUB
     if public_status == "found" and not (result.get("phones") or result.get("emails")):
         public_status = "not_found"
     store.record_enrichment_event(
@@ -173,6 +180,11 @@ def _retry(job: dict, reason: str, result: dict | None = None) -> dict:
         if str(job.get("job_source") or "") == "halo_backfill"
         else _EXTENSION_MAX_ATTEMPTS
     )
+    saved = job.get("result") or {}
+    paid = reason == "fallback_failed" or (isinstance(saved, dict) and saved.get("fallback_stage") == "apify")
+    if paid:
+        # Do not lose a paid run's state by starting the search again.
+        max_attempts = 1
     if attempts >= max_attempts:
         failure = dict(result or {})
         result = {
@@ -183,7 +195,9 @@ def _retry(job: dict, reason: str, result: dict | None = None) -> dict:
         }
         if failure.get("api_response") is not None:
             result["api_response"] = failure["api_response"]
-        if str(job.get("job_source") or "") == "experimental_extension":
+        if paid:
+            result["lookup_provider"] = fallback.PROVIDER
+        if _routed_job(job):
             for key in ("upstream_job_id", "upstream_status", "hub_attempts",
                         "hub_submitted_at", "hub_created_at", "hub_updated_at"):
                 if failure.get(key) is not None:
@@ -220,11 +234,11 @@ def _process_job(job: dict) -> dict:
     state = job.get("result") or {}
     if isinstance(state, str):
         state = json.loads(state)
-    paid_stage = job.get("job_source") == "experimental_extension" and state.get("fallback_stage") == "apify"
+    paid_stage = _routed_job(job) and state.get("fallback_stage") == "apify"
     if pilot:
         if not apify_lookup.configured():
             return _retry(job, "Apify test is disabled.")
-    elif str(job.get("job_source") or "") == "experimental_extension":
+    elif _routed_job(job):
         if not paid_stage and not (config.QUICK_SOURCER_JOBS_BASE_URL and config.QUICK_SOURCER_JOBS_API_KEY):
             return _retry(job, "experimental_hub_unconfigured")
     elif not production and not quick_sourcer_client.configured():
@@ -262,8 +276,10 @@ def _process_job(job: dict) -> dict:
             if result is None:
                 return {"status": "pending", "job_id": int(job["id"])}
             if result["status"] == "failed":
+                if job.get("job_source") == "halo_backfill":
+                    return _retry(job, "fallback_failed", result)
                 return _terminal(job, "failed", result)
-        elif job.get("job_source") == "experimental_extension" and fallback.enabled():
+        elif _routed_job(job) and fallback.enabled():
             try:
                 primary = _experimental_job(job, candidate, with_fallback=True)
             except (httpx.HTTPError, ValueError, OSError):
@@ -282,14 +298,13 @@ def _process_job(job: dict) -> dict:
         if result.get("status") == "failed":
             return _retry(job, "temporary_lookup_failure", result)
         if str(job.get("job_source") or "") == "halo_backfill":
-            # Callback before making the queue item terminal. If Halo is
-            # temporarily unavailable, retrying reuses the Quick Sourcer cache
-            # instead of spending another live search.
+            # Never include provider diagnostics in a contact callback.
             healthboard_auth.report_halo_profile_backfill(
                 profile_id=str(job.get("external_ref") or ""),
                 candidate_id=candidate_id,
                 status=str(result.get("status") or "failed"),
-                result={key: value for key, value in result.items() if key != "api_response"},
+                result={key: value for key, value in result.items()
+                        if key not in {"api_response", "apify_display", "apify_run_id"}},
                 attempts=int(job.get("attempts") or 0),
             )
             status = "succeeded" if result.get("status") == "found" else "not_found"

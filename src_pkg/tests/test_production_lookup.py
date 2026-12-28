@@ -331,3 +331,71 @@ def test_medhunt2_defaults_and_kill_switch(service, monkeypatch):
     monkeypatch.setenv("APIFY_TEST_TOKEN", "fake")
     monkeypatch.setenv("RENDER_EXTERNAL_HOSTNAME", "medhunt1.onrender.com")
     assert not api.health()["apify_fallback_active"]
+
+
+@pytest.mark.parametrize("path", ["candidate", "records", "refresh", "batch", "halo"])
+@pytest.mark.parametrize("scenario", ["hit", "miss", "error"])
+def test_medhunt2_other_routes(service, monkeypatch, path, scenario):
+    from sourcing import quick_sourcer_client as hub
+    monkeypatch.setenv("RENDER_EXTERNAL_HOSTNAME", "medhunt2.onrender.com")
+    monkeypatch.setattr(config, "QUICK_SOURCER_API_KEY", "")
+    s = service
+    if scenario == "miss":
+        s.fallback = {"found": False}
+    if scenario == "error":
+        s.hub_status = "failed"
+    body = api.QuickSourcerFindIn(name="Alex Example", location="Boston, MA")
+    if path == "candidate":
+        result = api.enrich_one(s.cid, s.request)
+    elif path == "records":
+        result = api.records_find(body)
+    elif path == "refresh":
+        store.save_provider_lookup("quick_sourcer", "prior", s.cid, hub._external_key(17), "found", {})
+        result = api.records_candidate(17, refresh=True)
+    elif path == "batch":
+        result = api.contact_lookup_batch(s.batch, s.request)["results"][str(s.cid)]
+    else:
+        result = api.halo_experimental_record(body)
+        assert result["found"] and not s.deliveries
+    assert result.get("lookup_provider", result.get("source")) == (
+        "experimental_hub" if scenario == "hit" else "apify_fallback")
+    assert ("2025550122" if scenario == "hit" else "2025550111") in str(result)
+    assert s.hits == ["hub", "hub_poll"] + ([] if scenario == "hit" else ["apify", "poll", "items"])
+
+
+@pytest.mark.parametrize("path", ["enqueue", "extension", "halo_backfill"])
+def test_medhunt2_remaining_queue_routes(service, monkeypatch, path):
+    monkeypatch.setenv("RENDER_EXTERNAL_HOSTNAME", "medhunt2.onrender.com")
+    monkeypatch.setattr(healthboard_auth, "report_halo_profile_backfill", lambda **kw: True)
+    s = service
+    s.fallback = {"found": False}
+    if path == "enqueue":
+        s.expected_source = "experimental_extension"
+        api.enqueue_contact_lookups(s.batch, s.request)
+    else:
+        s.expected_source = path
+        store.enqueue_contact_lookup_jobs(s.batch.run_id, [s.cid], "user", job_source=path)
+    for _ in range(6):
+        if s.tick() == "succeeded":
+            break
+    assert s.hits == ["hub", "hub_poll", "apify", "poll", "items"]
+    assert store.get_candidate(s.cid)["phones"] == ["2025550111"]
+
+
+def test_medhunt2_direct_dnc(service, monkeypatch):
+    monkeypatch.setenv("RENDER_EXTERNAL_HOSTNAME", "medhunt2.onrender.com")
+    store.add_dnc("2025550122")
+    body = api.QuickSourcerFindIn(name="Alex Example", location="Boston, MA")
+    result = api.halo_experimental_record(body)
+    assert not result["found"] and "2025550122" not in str(result)
+    assert service.hits == ["hub", "hub_poll"]
+
+
+def test_medhunt2_monitor_and_disabled_fallback(service, monkeypatch):
+    monkeypatch.setenv("RENDER_EXTERNAL_HOSTNAME", "medhunt2.onrender.com")
+    monkeypatch.setenv("MEDHUNT_APIFY_FALLBACK", "0")
+    assert api.halo_api_monitor()["service"] == "medhunt2"
+    service.fallback = {"found": False}
+    result = api.records_find(api.QuickSourcerFindIn(name="Alex Example", location="Boston, MA"))
+    assert result["lookup_provider"] == "experimental_hub" and result["status"] == "not_found"
+    assert service.hits == ["hub", "hub_poll"]

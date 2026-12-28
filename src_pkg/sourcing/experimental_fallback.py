@@ -4,7 +4,9 @@ import json
 import os
 import time
 
-from . import apify_lookup as apify, healthboard_auth, quick_sourcer_client as hub, store
+import httpx
+
+from . import apify_lookup as apify, config, healthboard_auth, person_name, quick_sourcer_client as hub, store
 
 PROVIDER = "apify_fallback"
 HUB = "experimental_hub"
@@ -140,3 +142,70 @@ def response_for(job):
     return {"available": True, "lookup_status": outcome,
             "experimental": {"status": result.get("hub_outcome"), "response": response} if staged else None,
             "apify": {"status": result.get("apify_outcome", outcome), "record": clean}}
+
+def routes_experimental():
+    # Turning off paid fallback must never switch Medhunt2 back to legacy search.
+    return medhunt2() or enabled()
+
+
+def _wait_for_hub(name, location, deadline):
+    def request(method, path, body=None):
+        remaining = deadline - time.monotonic()
+        if remaining <= 1:
+            raise TimeoutError("Experimental lookup deadline reached")
+        return hub._call(method, path, body, jobs=True, budget=remaining)
+
+    job = request("POST", "/jobs", {"name": name, "location": location})
+    job_id = str(job.get("job_id") or "").strip()
+    if not job_id or "/" in job_id or "?" in job_id or "#" in job_id:
+        raise ValueError("Missing experimental job ID")
+    while True:
+        item = request("GET", "/jobs/" + job_id)
+        status = str(item.get("status") or "").lower()
+        if status == "completed" and isinstance(item.get("result"), dict):
+            return hub.normalize(item["result"])
+        if status not in {"running", "queued"}:
+            raise ValueError("Experimental job failed")
+        time.sleep(min(2, max(0, deadline - time.monotonic())))
+
+
+def direct(name, location="", *, candidate_id=0, refresh=False, budget=145):
+    """One-off lookups use the same Hub and shared paid slots as queued searches."""
+    name = person_name.normalize_person_name(name) or str(name or "").strip()
+    location = str(location or "").strip()
+    if not name or not (config.QUICK_SOURCER_JOBS_BASE_URL and config.QUICK_SOURCER_JOBS_API_KEY):
+        return {**hub._empty("error", "Experimental search unavailable."), "lookup_provider": HUB}
+    key = hub._experimental_key(name, location)
+    record = None if refresh else hub._cached(key)
+    deadline = time.monotonic() + budget
+    if not record:
+        try:
+            record = _wait_for_hub(name, location, deadline - (min(55, budget * 0.45) if enabled() else 0))
+        except (httpx.HTTPError, ValueError, OSError):
+            record = hub._empty("error", "Experimental search failed.")
+        else:
+            hub._remember(key, candidate_id, record)
+    record = {**record, "lookup_provider": HUB}
+    record.pop("api_response", None)
+    if record.get("phones") or record.get("emails"):
+        # Suppression must not trigger a second provider.
+        return visible(record)
+    failed = record.get("status") not in ("found", "not_found")
+    if not enabled() or deadline - time.monotonic() < 2:
+        return record if failed else {**hub._empty("not_found"), "lookup_provider": HUB}
+    meta = {"lookup_provider": PROVIDER, "hub_outcome": "failed" if failed else "not_found"}
+    try:
+        second = apify.find(name, location, wait_seconds=deadline - time.monotonic(), display=False)
+    except apify.LookupFailure:
+        return {**hub._empty("error", "Fallback search failed."), **meta}
+    if second.get("error") or (failed and second.get("status") != "found"):
+        return {**hub._empty("error", "Lookup incomplete."), **meta}
+    return visible({**second, **meta})
+
+
+def visible(record):
+    public = hub.public_lookup_result(record)
+    if record.get("status") == "found" and not (public["emails"] or public["phones"]):
+        return {**hub._empty("not_found"), "lookup_provider": record["lookup_provider"], "suppressed": True}
+    return {**record, "emails": public["emails"],
+            "phones": [p for p in record.get("phones", []) if p["value"] in public["phones"]]}

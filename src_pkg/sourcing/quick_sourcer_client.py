@@ -52,6 +52,9 @@ def _external_key(external_id) -> str:
 
 
 def configured() -> bool:
+    from . import experimental_fallback
+    if experimental_fallback.routes_experimental():
+        return bool(config.QUICK_SOURCER_JOBS_BASE_URL and config.QUICK_SOURCER_JOBS_API_KEY)
     return bool(config.QUICK_SOURCER_ENABLED)
 
 
@@ -69,10 +72,12 @@ def status() -> dict:
             "oldest_active_seconds": 0, "measured_at": time.time(),
             "available": False,
         }
+    from . import experimental_fallback
+    routed = experimental_fallback.routes_experimental()
     return {
-        "enabled": bool(config.QUICK_SOURCER_ENABLED),
-        "configured": bool(config.QUICK_SOURCER_API_KEY),
-        "base_url": config.QUICK_SOURCER_BASE_URL,
+        "enabled": configured(),
+        "configured": configured() if routed else bool(config.QUICK_SOURCER_API_KEY),
+        "base_url": config.QUICK_SOURCER_JOBS_BASE_URL if routed else config.QUICK_SOURCER_BASE_URL,
         "search_pool": "dedicated" if config.QUICK_SOURCER_DEDICATED_IP else "shared",
         "typical_seconds": [30, 90],
         "requests": monitor,
@@ -372,6 +377,11 @@ def _call(method: str, path: str, payload: dict | None = None, *, jobs: bool = F
     # 502/503/504 early while the live-browser worker is being recycled; one
     # retry inside the remaining budget fixes that transient case without
     # allowing a single candidate to outlive the extension's request timeout.
+    from . import experimental_fallback
+    if experimental_fallback.routes_experimental() and (
+        not jobs or not config.QUICK_SOURCER_JOBS_BASE_URL or not config.QUICK_SOURCER_JOBS_API_KEY
+    ):
+        raise ValueError("Legacy lookup transport disabled")
     if "/jobs/" in path:
         purpose = "poll_hub_job"
     elif "/jobs" in path:
@@ -480,6 +490,9 @@ def _failure(exc: Exception, *, dedicated_ip: bool = False) -> dict:
 def find(name: str, location: str = "", candidate_id: int = 0,
          refresh: bool = False, dedicated_ip: bool | None = None) -> dict:
     """Search Quick Sourcer for one person, reusing a cached record by default."""
+    from . import experimental_fallback
+    if experimental_fallback.routes_experimental():
+        return experimental_fallback.direct(name, location, candidate_id=candidate_id, refresh=refresh)
     person = _text(name)
     if not person:
         return _empty("error", "A candidate name is required.")
@@ -570,6 +583,15 @@ def fetch(external_id: int, refresh: bool = False) -> dict:
         identifier = int(external_id)
     except (TypeError, ValueError):
         return _empty("error", "A Quick Sourcer record id is required.")
+    from . import experimental_fallback
+    if experimental_fallback.routes_experimental():
+        row = store.get_provider_lookup(_PROVIDER, _external_key(identifier))
+        cid = int((row or {}).get("candidate_id") or 0)
+        candidate = store.get_candidate(cid) if cid else None
+        if not candidate:
+            return _empty("not_found", "No linked candidate for this record.")
+        return experimental_fallback.direct(candidate["name"], candidate.get("location") or "",
+                                            candidate_id=cid, refresh=refresh)
     if not configured():
         return _empty("disabled", "Quick Sourcer is not configured on this backend.")
 
@@ -726,6 +748,11 @@ def lookup_candidate(
         return {"status": "failed", "emails": [], "phones": [], "phone_contacts": [],
                 "resume_required": False, "location_match": None}
 
+    from . import experimental_fallback, production_lookup
+    if experimental_fallback.routes_experimental():
+        result = experimental_fallback.direct(candidate["name"], candidate.get("location") or "",
+                                              candidate_id=candidate_id, refresh=refresh, budget=55)
+        return production_lookup._write(candidate, result)
     if not refresh:
         cached = cached_candidate_lookup(candidate_id, candidate)
         if cached:

@@ -86,7 +86,7 @@ def verify_extension_token(token: str) -> dict:
 
 
 def report_enrichment(token: str, *, event_id: str, candidate_id: int,
-                      status: str, source: str = "", run_id: str = "") -> bool:
+                      status: str, source: str = "", run_id: str = "", provider: str = "") -> bool:
     response = httpx.post(
         _url("/api/extension/activity/enrichment"),
         verify=verified_context(),
@@ -97,6 +97,7 @@ def report_enrichment(token: str, *, event_id: str, candidate_id: int,
             "status": status,
             "source": source,
             "run_id": run_id,
+            **({"provider": provider} if provider else {}),
         },
         timeout=config.HEALTHBOARD_AUTH_TIMEOUT,
     )
