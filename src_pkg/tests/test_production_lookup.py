@@ -530,3 +530,89 @@ def test_experimental_only_poll_transport(hub_only, recovers):
     assert s.tick(16) == ("succeeded" if recovers else "failed")
     assert s.hits.count("hub") == 1 and "apify" not in s.hits
     assert s.read()["lookup_provider"] == "experimental_hub"
+
+
+def _next_run(s, run_id):
+    s.batch = api.ContactLookupBatchIn(run_id=run_id, candidate_ids=[s.cid], confirmed=True)
+    api.enqueue_experimental_contact_lookups(s.batch, s.request)
+
+
+@pytest.mark.parametrize("empty", [
+    {"found": False},
+    {"found": True, "source": "usphonebook", "profile": {"fullPhoneAndAddressGated": True}},
+    {"found": True, "source": "searchpeoplefree", "email": "a***@example.test"},
+])
+def test_v57_ignores_legacy_empty_and_caches_retry_hit(hub_only, empty):
+    s = hub_only
+    hub = queue.quick_sourcer_client
+    key = hub._experimental_key("Alex Example", "Boston, MA")
+    old = hub.normalize(empty)
+    store.save_provider_lookup("quick_sourcer", "external", s.cid, key, old["status"], old)
+    api.enqueue_experimental_contact_lookups(s.batch, s.request)
+    assert s.tick() == "pending"
+    # A repeat submit of the same run or a status read must not start a new job.
+    api.enqueue_experimental_contact_lookups(s.batch, s.request)
+    api.contact_lookup_queue_status(s.batch, s.request)
+    assert s.tick() == "succeeded"
+    assert s.read()["phones"] == ["2025550122"]
+    _next_run(s, "hit-again")
+    assert s.tick() == "succeeded"
+    assert s.read()["phones"] == ["2025550122"]
+    assert s.hits == ["hub", "hub_poll"]
+    assert len(s.events) == 2
+
+
+@pytest.mark.parametrize("empty", [
+    {"found": False},
+    {"found": True, "name": "Alex Example", "candidate_id": 678, "phones": [], "email": ""},
+    {"found": True, "candidate_id": 678, "summary": {"emails": ["a***@example.test"]}},
+])
+def test_v57_new_miss_does_not_block_next_run(hub_only, empty):
+    s = hub_only
+    hub = queue.quick_sourcer_client
+    s.fallback = empty
+    api.enqueue_experimental_contact_lookups(s.batch, s.request)
+    assert s.tick() == "pending" and s.tick() == "not_found"
+    assert not s.deliveries
+    assert s.read()["status"] == "not_found"
+    assert store.get_provider_lookup("quick_sourcer", hub._experimental_key("Alex Example", "Boston, MA")) is None
+    assert store.get_provider_lookup("quick_sourcer", hub._external_key(678)) is None
+    s.fallback = {"found": True, "summary": {"emails": ["new@example.test"]}}
+    _next_run(s, "retry-after-empty")
+    assert s.tick() == "pending" and s.tick() == "succeeded"
+    _next_run(s, "reuse-email")
+    assert s.tick() == "succeeded"
+    assert s.read()["emails"] == ["new@example.test"]
+    assert s.hits == ["hub","hub_poll"] * 2
+
+
+def test_medhunt2_direct_cache_preserves_success_and_ttl(hub_only, monkeypatch):
+    s = hub_only
+    hub = queue.quick_sourcer_client
+    monkeypatch.setattr(config, "QUICK_SOURCER_CACHE_TTL_SECONDS", 30*86400)
+    name, location = "Alex Example", "Boston, MA"
+    s.fallback = {"found": False}
+    assert hub.find(name, location)["status"] == "not_found"
+    s.fallback = {"found": True, "profile": {"phones": [{"number": "2025550122"}]}}
+    assert hub.find(name, location)["status"] == "found"
+    s.fallback = {"found": True, "name": name}
+    assert hub.find(name, location, refresh=True)["status"] == "not_found"
+    clock = time.time()
+    monkeypatch.setattr(time, "time", lambda: clock + 29*86400)
+    assert hub.find(name, location)["cached"]
+    assert s.hits == ["hub","hub_poll"] * 3
+    monkeypatch.setattr(time, "time", lambda: clock + 31*86400)
+    assert hub.find(name, location)["status"] == "not_found"
+    assert s.hits == ["hub","hub_poll"] * 4
+
+
+def test_v57_cached_phone_rechecks_suppression(hub_only):
+    s = hub_only
+    api.enqueue_experimental_contact_lookups(s.batch, s.request)
+    assert s.tick() == "pending" and s.tick() == "succeeded"
+    store.add_dnc("2025550122")
+    s.deliveries.clear()
+    _next_run(s, "blocked-after-hit")
+    assert s.tick() == "not_found"
+    assert not s.read()["phones"] and not s.deliveries
+    assert s.hits == ["hub","hub_poll"]

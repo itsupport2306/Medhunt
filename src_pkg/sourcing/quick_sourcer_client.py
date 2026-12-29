@@ -84,6 +84,24 @@ def status() -> dict:
     }
 
 
+def _cacheable(result: dict) -> bool:
+    """Use the same policy for new results and existing provider cache rows."""
+    status = result.get("status")
+    if not config.is_medhunt2():
+        return status in {"found", "not_found"}
+    if status != "found":
+        return False
+    # Normalized records store masked emails separately. Keep suppression in
+    # public_lookup_result so a DNC entry cannot trigger another search.
+    return any(
+        isinstance(phone, dict) and _text(phone.get("value"))
+        for phone in result.get("phones") or []
+    ) or any(
+        _text(email) and not _MASKED_EMAIL_RE.search(_text(email))
+        for email in result.get("emails") or []
+    )
+
+
 def _cached(request_key: str) -> dict | None:
     if not config.QUICK_SOURCER_CACHE_TTL_SECONDS:
         return None
@@ -94,16 +112,16 @@ def _cached(request_key: str) -> dict | None:
     if age > config.QUICK_SOURCER_CACHE_TTL_SECONDS:
         return None
     result = row.get("result") or {}
-    if result.get("status") not in {"found", "not_found"}:
+    if not _cacheable(result):
         return None
     return {**result, "cached": True}
 
 
 def _remember(request_key: str, candidate_id: int, result: dict) -> None:
-    """Cache found records and confirmed no-matches, never lookup failures."""
-    status = str(result.get("status") or "")
-    if status not in {"found", "not_found"}:
+    """A miss on refresh must not overwrite a previously cached contact."""
+    if not _cacheable(result):
         return
+    status = result["status"]
     store.save_provider_lookup(
         _PROVIDER, "external", int(candidate_id or 0), request_key, status,
         {**result, "cached": False},
