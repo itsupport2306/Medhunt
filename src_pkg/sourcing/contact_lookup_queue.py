@@ -65,7 +65,9 @@ def _experimental_job(job: dict, candidate: dict, *, with_fallback=False) -> dic
             saved = {}
     upstream_id = str(saved.get("upstream_job_id") or "") if isinstance(saved, dict) else ""
     submitted_at = saved.get("hub_submitted_at") if isinstance(saved, dict) else None
-    options = {"project": fallback.hub_result} if with_fallback else {}
+    # Keep v57's contact-only success rule even with the paid fallback disabled.
+    require_contact = with_fallback or config.is_medhunt2()
+    options = {"project": fallback.hub_result} if require_contact else {}
     if with_fallback and submitted_at and time.time() - submitted_at > 300:
         return {"status": "failed", "upstream_job_id": upstream_id, "upstream_status": "timeout"}
     had_upstream_id = bool(upstream_id)
@@ -85,10 +87,16 @@ def _experimental_job(job: dict, candidate: dict, *, with_fallback=False) -> dic
         try:
             upstream = quick_sourcer_client.get_lookup_job(upstream_id)
         except Exception as exc:
-            # A temporary polling failure must not submit a second live search.
+            # Limit consecutive transport errors, not time spent queued or running.
+            # A successful poll resets the counter when the next state is saved.
+            failures = int(saved.get("poll_failures") or 0) + 1
+            if config.is_medhunt2() and failures >= 8:
+                return {"status": "failed", "error": "Experimental job status unavailable.",
+                        "upstream_job_id": upstream_id, "upstream_status": "poll_error",
+                        "hub_submitted_at": submitted_at}
             store.finish_contact_lookup_job(
                 int(job["id"]), "retry", {"upstream_job_id": upstream_id,
-                                           "hub_submitted_at": submitted_at},
+                                           "hub_submitted_at": submitted_at, "poll_failures": failures},
                 error=f"poll_{type(exc).__name__}",
                 retry_at=time.time() + 15,
             )
@@ -182,8 +190,8 @@ def _retry(job: dict, reason: str, result: dict | None = None) -> dict:
     )
     saved = job.get("result") or {}
     paid = reason == "fallback_failed" or (isinstance(saved, dict) and saved.get("fallback_stage") == "apify")
-    if paid:
-        # Do not lose a paid run's state by starting the search again.
+    if paid or (config.is_medhunt2() and (result or {}).get("upstream_status") in {"failed", "poll_error"}):
+        # The Hub handles its own retries. Do not resubmit a terminal job or a paid run.
         max_attempts = 1
     if attempts >= max_attempts:
         failure = dict(result or {})
@@ -195,9 +203,8 @@ def _retry(job: dict, reason: str, result: dict | None = None) -> dict:
         }
         if failure.get("api_response") is not None:
             result["api_response"] = failure["api_response"]
-        if paid:
-            result["lookup_provider"] = fallback.PROVIDER
         if _routed_job(job):
+            result["lookup_provider"] = fallback.PROVIDER if paid and not config.is_medhunt2() else fallback.HUB
             for key in ("upstream_job_id", "upstream_status", "hub_attempts",
                         "hub_submitted_at", "hub_created_at", "hub_updated_at"):
                 if failure.get(key) is not None:
@@ -271,6 +278,25 @@ def _process_job(job: dict) -> dict:
                 return _retry(job, str(exc))
             if result is None:
                 return {"status": "pending", "job_id": int(job["id"])}
+        elif _routed_job(job) and config.is_medhunt2():
+            # A deployment may reclaim a job between the Hub and a paid submission.
+            # Keep the Hub outcome, or resume polling the same ID if it was slow.
+            # Never submit a second search or replay a completed delivery.
+            if paid_stage and state.get("candidate_key") != fallback.fingerprint(candidate):
+                result = fallback.empty("failed", error="Candidate changed during lookup.")
+            elif paid_stage and state.get("hub_outcome") == "not_found":
+                info = {key: state[key] for key in ("api_response", "upstream_job_id",
+                        "upstream_status", "hub_attempts", "hub_submitted_at") if key in state}
+                result = fallback.empty("not_found", **info)
+            elif paid_stage and not (state.get("upstream_status") == "timeout" and state.get("upstream_job_id")):
+                result = fallback.empty("failed", error="Experimental lookup failed.",
+                                        upstream_status=state.get("upstream_status"),
+                                        upstream_job_id=state.get("upstream_job_id"))
+            else:
+                result = _experimental_job(job, candidate)
+                if result is None:
+                    return {"status": "pending", "job_id": int(job["id"])}
+            result["lookup_provider"] = fallback.HUB
         elif paid_stage:
             result = fallback.advance(job, candidate, state)
             if result is None:

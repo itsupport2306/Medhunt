@@ -9,7 +9,7 @@ import time
 import uuid
 import httpx
 
-from . import person_name, quick_sourcer_client as records, store
+from . import config, person_name, quick_sourcer_client as records, store
 from .outbound_tls import verified_context
 
 ACTOR = "VmfhYQ9tW4ijMWpuN"
@@ -50,8 +50,16 @@ def _retry_delay(rejections):
     return min(30, 2 ** rejections) + random.uniform(0, 0.75)
 
 
+def _token():
+    # Medhunt2 is Experimental-only, including pilot endpoints and old queue entries.
+    # Keep historical results readable without allowing outbound Apify requests.
+    if config.is_medhunt2():
+        return ""
+    return os.getenv("APIFY_TEST_TOKEN", "").strip()
+
+
 def configured():
-    return bool(os.getenv("APIFY_TEST_TOKEN", "").strip())
+    return bool(_token())
 
 
 def _id(value):
@@ -61,7 +69,7 @@ def _id(value):
 
 
 def _request(path, body=None):
-    token = os.getenv("APIFY_TEST_TOKEN", "").strip()
+    token = _token()
     if not token:
         raise LookupFailure("Apify test is disabled.")
     try:

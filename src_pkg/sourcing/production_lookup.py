@@ -14,7 +14,7 @@ HUB = "experimental_hub"
 
 def enabled():
     # A pilot token alone must never route regular extension traffic to Apify.
-    return (not experimental_fallback.medhunt2() and not experimental_fallback.enabled()
+    return (not config.is_medhunt2() and not experimental_fallback.enabled()
             and healthboard_auth.enabled() and apify.configured()
             and os.getenv("MEDHUNT_APIFY_PRIMARY", "0").strip().lower() in ("1", "true", "yes", "on"))
 

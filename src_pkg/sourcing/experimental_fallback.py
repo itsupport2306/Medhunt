@@ -12,13 +12,9 @@ PROVIDER = "apify_fallback"
 HUB = "experimental_hub"
 
 
-def medhunt2():
-    return os.getenv("RENDER_EXTERNAL_HOSTNAME", "").strip().lower() == "medhunt2.onrender.com"
-
-
 def enabled():
-    default = "1" if medhunt2() else "0"
-    return (os.getenv("MEDHUNT_APIFY_FALLBACK", default).strip().lower() in {"1", "yes", "true", "on"}
+    return (not config.is_medhunt2()
+            and os.getenv("MEDHUNT_APIFY_FALLBACK", "0").strip().lower() in {"1", "yes", "true", "on"}
             and healthboard_auth.enabled() and apify.configured())
 
 
@@ -145,7 +141,7 @@ def response_for(job):
 
 def routes_experimental():
     # Turning off paid fallback must never switch Medhunt2 back to legacy search.
-    return medhunt2() or enabled()
+    return config.is_medhunt2() or enabled()
 
 
 def _wait_for_hub(name, location, deadline):

@@ -274,6 +274,10 @@ PDL_ENABLED = bool(PDL_API_KEY) and os.getenv(
 # verification policy.
 CONTACT_LOOKUP_PROVIDER = "quick_sourcer"
 
+def is_medhunt2() -> bool:
+    return os.getenv("RENDER_EXTERNAL_HOSTNAME", "").strip().lower() == "medhunt2.onrender.com"
+
+
 # ---- Quick Sourcer external contact lookup ----
 # Quick Sourcer drives a real browser against public people-search sites, so an
 # uncached search takes 30-90 seconds and the client timeout is generous.  The

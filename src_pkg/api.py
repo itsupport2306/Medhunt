@@ -65,7 +65,7 @@ async def lifespan(_app: FastAPI):
         nexus_delivery.stop()
 
 
-APP_VERSION = "3.37.31"
+APP_VERSION = "3.37.32"
 
 app = FastAPI(
     title="Medhunt Sourcing Assistant",
@@ -886,7 +886,7 @@ def halo_api_monitor():
         if queue.get("processing_job_key") else ""
     )
     return {
-        "service": "medhunt2" if experimental_fallback.medhunt2() else "medhunt1",
+        "service": "medhunt2" if config.is_medhunt2() else "medhunt1",
         "lookup_provider": {
             "enabled": bool(status.get("enabled")),
             "configured": bool(status.get("configured")),

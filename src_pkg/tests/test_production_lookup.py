@@ -321,7 +321,8 @@ def test_medhunt2_defaults_and_kill_switch(service, monkeypatch):
     monkeypatch.delenv("MEDHUNT_APIFY_FALLBACK", raising=False)
     monkeypatch.setenv("RENDER_EXTERNAL_HOSTNAME", "medhunt2.onrender.com")
     health = api.health()
-    assert health["experimental_primary"] and health["apify_fallback_active"]
+    assert health["experimental_primary"] and not health["apify_fallback_active"]
+    assert not health["pilot_ready"]
     assert not health["primary_active"] and health["apify_max_concurrent"] == 25
     monkeypatch.setenv("MEDHUNT_APIFY_FALLBACK", "0")
     assert api.health()["experimental_primary"] and not api.health()["apify_fallback_active"]
@@ -335,9 +336,9 @@ def test_medhunt2_defaults_and_kill_switch(service, monkeypatch):
 
 @pytest.mark.parametrize("path", ["candidate", "records", "refresh", "batch", "halo"])
 @pytest.mark.parametrize("scenario", ["hit", "miss", "error"])
-def test_medhunt2_other_routes(service, monkeypatch, path, scenario):
+def test_opt_in_fallback_other_routes(service, monkeypatch, path, scenario):
     from sourcing import quick_sourcer_client as hub
-    monkeypatch.setenv("RENDER_EXTERNAL_HOSTNAME", "medhunt2.onrender.com")
+    monkeypatch.setenv("MEDHUNT_APIFY_FALLBACK", "1")
     monkeypatch.setattr(config, "QUICK_SOURCER_API_KEY", "")
     s = service
     if scenario == "miss":
@@ -364,8 +365,8 @@ def test_medhunt2_other_routes(service, monkeypatch, path, scenario):
 
 
 @pytest.mark.parametrize("path", ["enqueue", "extension", "halo_backfill"])
-def test_medhunt2_remaining_queue_routes(service, monkeypatch, path):
-    monkeypatch.setenv("RENDER_EXTERNAL_HOSTNAME", "medhunt2.onrender.com")
+def test_opt_in_fallback_remaining_queue_routes(service, monkeypatch, path):
+    monkeypatch.setenv("MEDHUNT_APIFY_FALLBACK", "1")
     monkeypatch.setattr(healthboard_auth, "report_halo_profile_backfill", lambda **kw: True)
     s = service
     s.fallback = {"found": False}
@@ -399,3 +400,133 @@ def test_medhunt2_monitor_and_disabled_fallback(service, monkeypatch):
     result = api.records_find(api.QuickSourcerFindIn(name="Alex Example", location="Boston, MA"))
     assert result["lookup_provider"] == "experimental_hub" and result["status"] == "not_found"
     assert service.hits == ["hub", "hub_poll"]
+
+@pytest.fixture
+def hub_only(service, monkeypatch):
+    # Simulate the deployed service with the old token and switches still present.
+    monkeypatch.setenv("RENDER_EXTERNAL_HOSTNAME", "medhunt2.onrender.com")
+    monkeypatch.setenv("MEDHUNT_APIFY_FALLBACK", "1")
+    monkeypatch.setenv("MEDHUNT_APIFY_PRIMARY", "1")
+    service.expected_source = "experimental_extension"
+    service.events = []
+    monkeypatch.setattr(healthboard_auth, "report_enrichment_service",
+                        lambda **kw: service.events.append(kw))
+    return service
+
+
+@pytest.mark.parametrize("path", ["v57", "enqueue", "extension", "halo_backfill"])
+@pytest.mark.parametrize("scenario", ["hit", "empty", "miss", "failed", "slow", "suppressed"])
+def test_experimental_only_queue(hub_only, monkeypatch, path, scenario):
+    s = hub_only
+    monkeypatch.setattr(healthboard_auth, "report_halo_profile_backfill", lambda **kw: True)
+    if scenario == "empty":
+        s.fallback = {"found": True, "name": "Alex Example", "source": "usphonebook"}
+    if scenario == "miss":
+        s.fallback = {"found": False}
+    if scenario == "failed":
+        s.hub_status = "failed"
+    if scenario == "suppressed":
+        store.add_dnc("2025550122")
+    if path == "v57":
+        api.enqueue_experimental_contact_lookups(s.batch, s.request)
+    elif path == "enqueue":
+        api.enqueue_contact_lookups(s.batch, s.request)
+    else:
+        s.expected_source = path
+        store.enqueue_contact_lookup_jobs(s.batch.run_id, [s.cid], "user", job_source=path)
+    assert s.tick() == "pending"
+    if scenario == "slow":
+        s.hub_status = "running"
+        assert s.tick(315) == "pending"
+        s.hub_status = "completed"
+    status = s.tick()
+    success = scenario in {"hit", "slow"}
+    assert status == ("succeeded" if success else "failed" if scenario == "failed" else "not_found")
+    assert s.hits[0] == "hub" and set(s.hits) <= {"hub", "hub_poll"}
+    assert s.hits.count("hub") == 1
+    if path != "halo_backfill":
+        assert s.read()["lookup_provider"] == "experimental_hub"
+        assert bool(s.deliveries) == success
+        assert len(s.events) == 1 and s.events[0]["provider"] == "experimental_hub"
+        assert s.events[0]["status"] == ("found" if success else status)
+    assert bool(store.get_candidate(s.cid)["phones"]) == success
+
+
+@pytest.mark.parametrize("path", ["candidate", "records", "batch", "halo"])
+def test_experimental_only_sync_miss(hub_only, path):
+    s = hub_only
+    s.fallback = {"found": True, "name": "Alex Example"}
+    body = api.QuickSourcerFindIn(name="Alex Example", location="Boston, MA")
+    if path == "candidate":
+        result = api.enrich_one(s.cid, s.request)
+    elif path == "records":
+        result = api.records_find(body)
+    elif path == "batch":
+        result = api.contact_lookup_batch(s.batch, s.request)["results"][str(s.cid)]
+    else:
+        result = api.halo_experimental_record(body)
+    assert not s.deliveries and s.hits == ["hub", "hub_poll"]
+    if path == "halo":
+        assert not result["found"] and result["source"] == "experimental_hub"
+    else:
+        assert result["status"] == "not_found" and result["lookup_provider"] == "experimental_hub"
+
+
+def test_disabled_even_for_test_accounts(hub_only):
+    s = hub_only
+    health = api.health()
+    assert health["experimental_primary"]
+    assert not any(health[k] for k in ("primary_active", "pilot_ready", "apify_fallback_active"))
+    s.request.state.user["email"] = next(iter(apify_lookup.TESTERS))
+    with pytest.raises(api.HTTPException) as exc:
+        api.pilot_queue(s.batch, s.request)
+    assert exc.value.status_code == 503
+    with pytest.raises(apify_lookup.LookupFailure):
+        apify_lookup.start("Alex Example", "Boston, MA")
+    with pytest.raises(apify_lookup.LookupFailure):
+        apify_lookup._request("actors/test/runs", {})
+    assert s.hits == []
+
+
+@pytest.mark.parametrize("prior,outcome", [("timeout", "succeeded"), ("completed", "not_found"), ("failed", "failed")])
+def test_deploy_between_hub_and_fallback(hub_only, prior, outcome):
+    s = hub_only
+    api.enqueue_experimental_contact_lookups(s.batch, s.request)
+    job = store.claim_contact_lookup_job()
+    state = {"fallback_stage": "apify", "candidate_key": queue.fallback.fingerprint(store.get_candidate(s.cid)),
+             "upstream_job_id": "hub1", "upstream_status": prior, "hub_submitted_at": time.time()-330,
+             "hub_outcome": "not_found" if prior == "completed" else "failed"}
+    store.finish_contact_lookup_job(job["id"], "retry", state, retry_at=time.time())
+    assert s.tick() == outcome
+    assert s.hits == (["hub_poll"] if prior == "timeout" else [])
+    assert len(s.events) == 1 and s.events[0]["provider"] == "experimental_hub"
+
+
+def test_experimental_only_ceipal(hub_only):
+    s = hub_only
+    s.request.state.user["delivery_targets"] = {"ceipal": True}
+    api.enqueue_experimental_contact_lookups(s.batch, s.request)
+    assert s.tick() == "pending" and s.tick() == "succeeded"
+    assert s.read()["ats_destination"] == "ceipal" and s.read()["resume_required"]
+    assert contact_access.project_candidate(store.get_candidate(s.cid))["contacts_trusted"]
+    assert s.hits == ["hub","hub_poll"] and not s.deliveries
+
+@pytest.mark.parametrize("recovers", [True, False])
+def test_experimental_only_poll_transport(hub_only, recovers):
+    s = hub_only
+    api.enqueue_experimental_contact_lookups(s.batch, s.request)
+    assert s.tick() == "pending"
+    s.poll_error = True
+    for _ in range(7):
+        assert s.tick(16) == "pending"
+    if recovers:
+        s.poll_error = False
+        s.hub_status = "queued"
+        assert s.tick(220) == "pending"
+        s.poll_error = True
+        assert s.tick(16) == "pending"
+        s.poll_error = False
+        s.hub_status = "completed"
+    assert s.tick(16) == ("succeeded" if recovers else "failed")
+    assert s.hits.count("hub") == 1 and "apify" not in s.hits
+    assert s.read()["lookup_provider"] == "experimental_hub"
