@@ -579,7 +579,7 @@ def cached_candidate_lookup(candidate_id: int, candidate: dict, *, experimental_
             return project(candidate, cached)
         return apply_to_candidate(candidate_id, cached) if cached else None
     verification = candidate.get("verification") or {}
-    if verification.get("source") not in (CONTACT_SOURCE, "apify_truepeoplesearch"):
+    if verification.get("source") not in (CONTACT_SOURCE, "apify_truepeoplesearch", "api12"):
         saved = contact_access.project_candidate(candidate)
         if saved.get("contacts_trusted") and (saved.get("emails") or saved.get("phones")):
             return {
@@ -714,7 +714,8 @@ def _stored_record(result: dict) -> dict:
     }
 
 
-def apply_to_candidate(candidate_id: int, result: dict, *, provider: str = CONTACT_SOURCE) -> dict:
+def apply_to_candidate(candidate_id: int, result: dict, *, provider: str = CONTACT_SOURCE,
+                       expected_profile: dict | None = None) -> dict:
     """Persist one provider record against a stored candidate."""
     public = public_lookup_result(result)
     found = result.get("status") == "found"
@@ -734,11 +735,18 @@ def apply_to_candidate(candidate_id: int, result: dict, *, provider: str = CONTA
             "error": result.get("error") or "",
         },
     }
+    if expected_profile is not None:
+        if not has_usable_contact:
+            return {**public, "status": "not_found"}
+        verification["record"]["phones"] = [
+            p for p in verification["record"]["phones"] if p["value"] in public["phones"]
+        ]
     store.update_candidate(
         candidate_id,
+        **({"expected_profile": expected_profile} if expected_profile is not None else {}),
         emails=public["emails"],
         phones=public["phones"],
-        addresses=list(result.get("addresses") or [])[:40] if found else [],
+        **({} if expected_profile is not None else {"addresses": list(result.get("addresses") or [])[:40] if found else []}),
         enrich_status="success" if found else (
             "error" if public["status"] == "failed" else "no_match"
         ),

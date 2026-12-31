@@ -65,7 +65,7 @@ def project_candidate(candidate: dict | None, *, blocked_contact_keys=None) -> d
         "addresses": [],
         "contacts_trusted": False,
     }
-    if str((source.get("verification") or {}).get("source") or "") in ("quick_sourcer", "apify_truepeoplesearch"):
+    if str((source.get("verification") or {}).get("source") or "") in ("quick_sourcer", "apify_truepeoplesearch", "api12"):
         return _public_record_projection(
             source, projected, blocked_contact_keys=blocked_contact_keys,
         )

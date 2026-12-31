@@ -32,7 +32,7 @@ from pydantic import BaseModel, Field
 from sourcing import (
     store, intake, ranking, outreach, config, storage,
     resume_enrichment, resume_identity, contact_access,
-    person_name, phone_policy, quick_sourcer_client, apify_lookup, production_lookup, experimental_fallback,
+    person_name, phone_policy, quick_sourcer_client, apify_lookup, production_lookup, experimental_fallback, api12_lookup,
     nexus_delivery, resume_extraction, watcher_notifications, healthboard_auth,
     profile_resume, zoom_sms,
     contact_lookup_queue, ats_routing, ceipal_delivery, nexus_taxonomy, nexus_sync, memory_monitor,
@@ -512,7 +512,7 @@ def _public_candidate(candidate: dict | None, actor: dict | None = None) -> dict
     )
     public = {key: projected.get(key) for key in allowed if key in projected}
     public["records_available"] = bool(
-        str(projected.get("contact_source") or "") in ("quick_sourcer", apify_lookup.SOURCE)
+        str(projected.get("contact_source") or "") in ("quick_sourcer", apify_lookup.SOURCE, api12_lookup.SOURCE)
     )
     public["ats_destination"] = ats.get("destination") or "nexus"
     # Keep fields for older extension builds, but no longer expose external ATS
@@ -859,6 +859,7 @@ def health():
         "status": "ok",
         "service": "medhunt-api",
         "version": APP_VERSION,
+        "api12_ready": bool(healthboard_auth.enabled() and api12_lookup.configured()),
         "pilot_ready": bool(healthboard_auth.enabled() and apify_lookup.configured()),
         "primary_active": production_lookup.enabled(),
         "experimental_primary": production_lookup.fallback_ready() and not production_lookup.enabled(),
@@ -1041,14 +1042,26 @@ def enqueue_contact_lookups(body: ContactLookupBatchIn, request: Request):
     return _enqueue_contact_lookups(body, request, job_source="extension")
 
 
-def _require_pilot(request: Request):
+def _require_pilot(request: Request, provider=apify_lookup):
     actor = _request_user(request)
     if (not healthboard_auth.enabled() or not getattr(request.state, "healthboard_extension_token", "")
             or not actor.get("sub") or str(actor.get("email") or "").strip().casefold() not in apify_lookup.TESTERS):
         raise HTTPException(403, "This account is not enabled for the lookup pilot.")
-    if not apify_lookup.configured():
+    if not provider.configured():
         raise HTTPException(503, "The lookup pilot is not configured.")
     return actor
+
+
+@app.get("/api12/ready")
+def api12_ready(request: Request):
+    _require_pilot(request, api12_lookup)
+    return {"enabled": True, "provider": api12_lookup.SOURCE}
+
+
+@app.post("/api12/contact-lookup/queue")
+def api12_queue(body: ContactLookupBatchIn, request: Request):
+    _require_pilot(request, api12_lookup)
+    return _enqueue_contact_lookups(body, request, job_source=api12_lookup.JOB)
 
 
 @app.get("/pilot/ready")
@@ -1128,6 +1141,12 @@ def _enqueue_contact_lookups(body: ContactLookupBatchIn, request: Request, *, jo
             email=str(actor.get("email") or ""),
             name=str(actor.get("name") or ""),
         )
+    binding = {}
+    if job_source == api12_lookup.JOB:
+        selected = store.get_candidates(body.candidate_ids)
+        if len(selected) != len(set(body.candidate_ids)):
+            raise HTTPException(404, "Candidate not found.")
+        binding["external_refs"] = {c["id"]: api12_lookup.fingerprint(c) for c in selected}
     newly_held = []
     if body.hold_nexus_classification and ats_routing.destination_for(actor) == "nexus":
         newly_held = _set_nexus_classification_hold(body.candidate_ids, user_id)
@@ -1136,7 +1155,7 @@ def _enqueue_contact_lookups(body: ContactLookupBatchIn, request: Request, *, jo
             body.run_id, body.candidate_ids, user_id,
             delivery_target=ats_routing.destination_for(actor),
             per_user_limit=healthboard_auth.medhunt_contact_lookup_limit(user_id),
-            job_source=job_source,
+            job_source=job_source, **binding,
         )
     except store.ContactLookupQueueLimitError as exc:
         for candidate_id in newly_held:
@@ -1251,6 +1270,9 @@ def _public_contact_lookup_job(item: dict) -> dict:
     ).hexdigest()[:12].upper()
     result = dict(item.get("result") or {})
     result.pop("api_response", None)
+    if item.get("job_source") == api12_lookup.JOB:
+        result.pop("upstream_job_id", None)
+        result["lookup_provider"] = api12_lookup.SOURCE
     if item.get("job_source") in ("experimental_extension", "extension", "halo_backfill"):
         for private in ("candidate_key", "expected_attempt", "apify_display", "waiting_since", "fallback_stage"):
             result.pop(private, None)
